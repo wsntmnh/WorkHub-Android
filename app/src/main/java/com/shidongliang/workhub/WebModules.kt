@@ -298,16 +298,24 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                 })();""")
                 fillAndConfirm(lastVin6)
                 scope.launch {
-                    delay(2500)
-                    var success = false
-                    webView.evaluateJavascript(
-                        "(function(){ var t=document.body.innerText||''; return /成功/.test(t) && t.indexOf('$lastVin6')>=0; })();"
-                    ) { r -> success = r == "true" }
-                    delay(400)
-                    if (success && pendingChain != null) {
-                        val parent = if (pendingChain == "下线驳运") "下线管理" else "入库管理"
-                        gotoShortcut(parent, pendingChain!!) { fillAndConfirm(lastVin6) }
-                        pendingChain = null
+                    // 轮询成功提示最多 12 秒，成功后退管理再进驳运自动填
+                    var done = false
+                    repeat(24) {
+                        if (!done) {
+                            delay(500)
+                            var success = false
+                            webView.evaluateJavascript(
+                                "(function(){ var t=document.body.innerText||''; return /成功/.test(t); })();"
+                            ) { r -> success = r == "true" }
+                            delay(200)
+                            if (success && pendingChain != null) {
+                                done = true
+                                val parent = if (pendingChain == "下线驳运") "下线管理" else "入库管理"
+                                val child = pendingChain!!
+                                pendingChain = null
+                                gotoShortcut(parent, child) { fillAndConfirm(lastVin6) }
+                            }
+                        }
                     }
                 }
             }
