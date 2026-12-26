@@ -294,6 +294,8 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                 saveWarehouseRecord(context, "上汽仓储", vin)
                 // 当前在入库扫描/下线扫描页则成功后进对应驳运（轮询成功提示含后6位）
                 eval("""(function(){ var t=document.body.innerText||'';
+                  document.querySelectorAll('div,span,p,li,td,section').forEach(function(el){
+                    if((el.innerText||'').indexOf('扫描成功')>=0) el.setAttribute('data-wh-old','1');});
                   WhBridge.event(t.indexOf('下线扫描')>=0?'offline':(t.indexOf('入库扫描')>=0?'inbound':'other'));
                 })();""")
                 fillAndConfirm(lastVin6)
@@ -305,7 +307,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                             delay(500)
                             var success = false
                             webView.evaluateJavascript(
-                                "(function(){ var t=document.body.innerText||''; return /成功/.test(t); })();"
+                                "(function(){ var f=false; document.querySelectorAll('div,span,p,li,td,section').forEach(function(el){ if((el.innerText||'').indexOf('扫描成功')>=0 && !el.getAttribute('data-wh-old')) f=true; }); return f; })();"
                             ) { r -> success = r == "true" }
                             delay(200)
                             if (success && pendingChain != null) {
