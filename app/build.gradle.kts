@@ -10,8 +10,8 @@ android {
         applicationId = "com.shidongliang.workhub"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.1.0"
         // 只打真机架构，去掉 x86/x86_64 模拟器原生库（约省 35MB）
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
