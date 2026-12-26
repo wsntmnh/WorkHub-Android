@@ -83,7 +83,7 @@ function whVinHint(node){
 }
 function whIsVinInput(el){
   if(!el || (el.tagName!=='INPUT' && el.tagName!=='TEXTAREA')) return false;
-  if(el.disabled) return false;
+  if(el.disabled || el.readOnly) return false;
   var hint=whVinHint(el);
   if(/库区|库道|库位|请选择/.test(hint)) return false;
   if(hint.indexOf('VIN')>=0 || hint.indexOf('车架')>=0) return true;
@@ -251,7 +251,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                 delay(600)
                 var done = false
                 webView.evaluateJavascript(
-                    "(function(){ $JS_FILL_INTO return whClickText(['$child','${child.replace("（", "(").replace("）", ")")}','无计划移位']); })();"
+                    "(function(){ $JS_FILL_INTO return whClickText(['$child','${child.replace("（", "(").replace("）", ")")}']); })();"
                 ) { r -> done = r == "true" }
                 delay(300)
                 if (done) { after?.invoke(); return@launch }
@@ -262,7 +262,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
     LaunchedEffect(Unit) {
         webView.addJavascriptInterface(WhBridge(context, "vwms",
             onScan = { scanning = true }, onEvent = { name ->
-                pendingChain = when (name) { "offline" -> "下线驳运"; "inbound" -> "入库驳运"; else -> pendingChain }
+                pendingChain = when (name) { "offline" -> "下线驳运"; "inbound" -> "入库驳运"; else -> null }
             }), "WhBridge")
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
@@ -307,7 +307,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                             delay(500)
                             var success = false
                             webView.evaluateJavascript(
-                                "(function(){ var f=false; document.querySelectorAll('div,span,p,li,td,section').forEach(function(el){ if((el.innerText||'').indexOf('扫描成功')>=0 && !el.getAttribute('data-wh-old')) f=true; }); return f; })();"
+                                "(function(){ var f=false; document.querySelectorAll('div,span,p,li,td,section').forEach(function(el){ if((el.innerText||'').indexOf('扫描成功')>=0 && !el.getAttribute('data-wh-old') && (document.body.innerText||'').indexOf('$lastVin6')>=0) f=true; }); return f; })();"
                             ) { r -> success = r == "true" }
                             delay(200)
                             if (success && pendingChain != null) {
@@ -464,8 +464,11 @@ const val HONGXUN_TAP_JS = """
     }
     return null;
   }
+  var touchStartAt=0;
+  document.addEventListener('touchstart', function(){ touchStartAt=Date.now(); }, true);
   document.addEventListener('touchend', function(e){
     if(e && !e.isTrusted) return;
+    if(Date.now()-touchStartAt>600) return;
     var touch=e.changedTouches && e.changedTouches[0];
     if(!touch) return;
     var cx=touch.clientX, cy=touch.clientY;
@@ -487,8 +490,9 @@ const val HONGXUN_TAP_JS = """
     var target=tappedVinInput(el);
     if(!target && scanRow) target=bandInput;
     if(!target) return;
-    var pm=((document.body.innerText||'')+'').match(/[A-HJ-NPR-Z0-9]{17}/);
-    var fillVin=window.__whLastVin || (pm ? pm[0] : '');
+    var pm=((document.body.innerText||'')+'').match(/[A-HJ-NPR-Z0-9]{17}/g) || [];
+    var uniq=[...new Set(pm)];
+    var fillVin=uniq.length===1 ? uniq[0] : (window.__whLastVin || '');
     if(!fillVin) return;
     e.preventDefault(); e.stopPropagation();
     if(fillVin===lastAutoFillVin && Date.now()-lastAutoFillAt<3000) return;
