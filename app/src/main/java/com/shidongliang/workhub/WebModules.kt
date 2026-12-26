@@ -238,6 +238,8 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
           if(!el) return;
           whFillInto(el, '$vin6');
           setTimeout(function(){ whClickText(['确认']); }, 500);
+          setTimeout(function(){ whClickText(['选择']); }, 1100);
+          setTimeout(function(){ whClickText(['开始驳运']); }, 1800);
         })();""")
     }
     fun gotoShortcut(parent: String, child: String, after: (() -> Unit)? = null) {
