@@ -76,7 +76,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.math.roundToInt
 
-// 仓储工作台安卓版 1.0.0：对齐 iOS 1.6.2 四合一形态。
+// 仓储工作台安卓版 1.0.1：对齐 iOS 1.6.6 四合一形态。
 // 上汽仓储 / 车架号扫码 / 荣威预调表 / 鸿讯物流，模块常驻，左边缘右滑回主页，
 // 右侧玻璃快捷条（扫码 + 另外三个软件）。账号密码只存本机加密存储，Ws 自己登录。
 
@@ -251,7 +251,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean, onOpen: (Int) -> Unit,
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.0.0 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.0.1 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
