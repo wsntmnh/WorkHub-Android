@@ -71,6 +71,66 @@ function whClickText(texts){
   }
   return false;
 }
+// VIN 输入框判定（对齐 iOS 1.6.6）：placeholder/属性含 VIN 或车架，
+// uni-app 内层 input 无 placeholder 时看祖先组件的占位文字（限高防整表误判）。
+function whVinHint(node){
+  if(!node || !node.getAttribute) return '';
+  var t='';
+  ['placeholder','aria-label','name','id','title','data-placeholder'].forEach(function(a){
+    t+=' '+(node.getAttribute(a)||'');
+  });
+  return t.toUpperCase();
+}
+function whIsVinInput(el){
+  if(!el || (el.tagName!=='INPUT' && el.tagName!=='TEXTAREA')) return false;
+  if(el.disabled) return false;
+  var hint=whVinHint(el);
+  if(/库区|库道|库位|请选择/.test(hint)) return false;
+  if(hint.indexOf('VIN')>=0 || hint.indexOf('车架')>=0) return true;
+  var cur=el.parentElement;
+  for(var depth=0; depth<6 && cur; depth++){
+    if(whVinHint(cur).indexOf('VIN')>=0) return true;
+    var r=cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+    if(r && r.height>0 && r.height<=160){
+      var phEl=cur.querySelector ? cur.querySelector('.uni-input-placeholder, [class*="placeholder"]') : null;
+      var phText=phEl ? ((phEl.innerText||phEl.textContent||'')+'') : '';
+      if(phText.toUpperCase().indexOf('VIN')>=0 || phText.indexOf('车架')>=0) return true;
+      var txt=((cur.innerText||cur.textContent||'')+'').trim();
+      if(txt.length<=80 && !/目的库|库区|库道|库位|请选择/.test(txt)
+          && (txt.toUpperCase().indexOf('VIN')>=0 || txt.indexOf('车架号')>=0)) return true;
+    }
+    cur=cur.parentElement;
+  }
+  return false;
+}
+// 只找真正的 VIN 框填值，不兜底到任意可见框（防填进目的库区/库位）。
+function whFindVinInput(){
+  var inputs=[].slice.call(document.querySelectorAll('input, textarea'));
+  var vin=inputs.filter(function(i){ return whIsVinInput(i); });
+  return vin.find(function(i){ return whVisible(i); }) || vin[0] || null;
+}
+// 目的库区/库道/库位/请选择等区域：不激活扫码、不自动填（iOS 1.6.4）。
+function whExcludedTap(target, cy){
+  var rc=target;
+  for(var rd=0; rd<4 && rc; rd++){
+    var rr=rc.getBoundingClientRect ? rc.getBoundingClientRect() : null;
+    if(rr && rr.height>0 && rr.height<=90){
+      var rowText=((rc.innerText||rc.textContent||'')+'').replace(/\s+/g,'');
+      if(rowText.length<=80 && /目的库|库区|库道|库位|请选择/.test(rowText)) return true;
+      break;
+    }
+    rc=rc.parentElement;
+  }
+  var words=['电检库位','目的库区','目的库道','目的库位','库区','库道','库位','请选择'];
+  var els=document.querySelectorAll('div, span, label, p, text');
+  for(var i=0;i<els.length;i++){
+    var lt=((els[i].textContent||'')+'').replace(/\s+/g,'').replace(/^\*/,'');
+    if(words.indexOf(lt)<0) continue;
+    var lr=els[i].getBoundingClientRect();
+    if(lr.height>0 && Math.abs((lr.top+lr.bottom)/2 - cy) < 40) return true;
+  }
+  return false;
+}
 """
 
 /** 登录捕获+自动登录：手动登录成功（离开登录页）后才存；有保存凭据且在登录页则填入点登录，
@@ -174,11 +234,9 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
     fun eval(js: String) { webView.post { webView.evaluateJavascript(js, null) } }
     fun fillAndConfirm(vin6: String) {
         eval("""(function(){ $JS_FILL_INTO
-          var inputs=[].slice.call(document.querySelectorAll('input'));
-          var el=inputs.find(function(i){ return /VIN|车架/i.test(i.placeholder||''); })
-              || document.activeElement;
-          if(!el || el.tagName!=='INPUT') el=inputs.find(function(i){ return whVisible(i); });
-          if(el){ whFillInto(el, '$vin6'); }
+          var el=whFindVinInput();
+          if(!el) return;
+          whFillInto(el, '$vin6');
           setTimeout(function(){ whClickText(['确认']); }, 500);
         })();""")
     }
@@ -277,15 +335,23 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
     }
 }
 
+// 上汽（对齐 iOS 1.6.6）：只在真实点按 VIN 输入框时开扫码（无 focusin 触发），
+// 目的库区/库道/库位/请选择区域不激活；扫码只填后 6 位（原生侧截取）。
 const val VWMS_TAP_JS = """
 (function(){
   if(window.__whVwmsTap) return; window.__whVwmsTap=true;
+  var lastScanAt=0;
   document.addEventListener('click', function(e){
+    if(e && !e.isTrusted) return;
     var el=e.target;
-    if(el && el.tagName==='INPUT' && /VIN|车架/i.test(el.placeholder||'')){
-      e.preventDefault(); el.blur();
-      WhBridge.scan();
-    }
+    if(!whIsVinInput(el)) return;
+    var cy=(typeof e.clientY==='number') ? e.clientY
+      : (el.getBoundingClientRect().top+el.getBoundingClientRect().bottom)/2;
+    if(whExcludedTap(el, cy)) return;
+    e.preventDefault(); e.stopPropagation(); el.blur();
+    if(Date.now()-lastScanAt<800) return;
+    lastScanAt=Date.now();
+    WhBridge.scan();
   }, true);
 })();
 """
@@ -324,9 +390,7 @@ fun HongXunModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Uni
                 saveWarehouseRecord(context, "鸿讯物流", vin)
                 eval("""(function(){ $JS_FILL_INTO
                   window.__whLastVin='$vin';
-                  var inputs=[].slice.call(document.querySelectorAll('input'));
-                  var el=inputs.find(function(i){ return /VIN|车架/i.test(i.placeholder||''); })
-                      || inputs.find(function(i){ return whVisible(i); });
+                  var el=whFindVinInput();
                   if(el) whFillInto(el, '$vin');
                 })();""")
             }
@@ -334,40 +398,88 @@ fun HongXunModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Uni
     }
 }
 
+// 鸿讯（对齐 iOS 1.6.4–1.6.6）：只有 VIN 框右侧红框区（右 28%）点按开扫码；
+// 左侧点进 VIN 输入框才自动填上次完整 VIN（无上次则取页面上方 17 位，移车待检）；
+// 目的库区/库道/库位/请选择/电检库位区域不激活不填；同一 VIN 3 秒内只自动填一次；
+// 自动输入只在真实点按（touchend）时触发，无 focusin 触发。
 const val HONGXUN_TAP_JS = """
 (function(){
   if(window.__whHxTap) return; window.__whHxTap=true;
+  var lastAutoFillAt=0, lastAutoFillVin='', lastScanAt=0;
   function labelBand(word, cy){
-    var els=document.querySelectorAll('div,span,label,text');
+    var els=document.querySelectorAll('div, span, label, p, text');
     for(var i=0;i<els.length;i++){
-      var t=(els[i].innerText||'').trim();
-      if(t.indexOf(word)>=0 && t.length<20){
-        var r=els[i].getBoundingClientRect();
-        if(Math.abs((r.top+r.bottom)/2 - cy) < 40) return true;
-      }
+      var lt=((els[i].textContent||'')+'').replace(/\s+/g,'').replace(/^\*/,'');
+      if(lt!==word) continue;
+      var lr=els[i].getBoundingClientRect();
+      if(lr.height>0 && Math.abs((lr.top+lr.bottom)/2 - cy) < 40) return true;
     }
     return false;
   }
+  function vinInputInBand(cy){
+    var inputs=document.querySelectorAll('input, textarea');
+    for(var i=0;i<inputs.length;i++){
+      if(!whIsVinInput(inputs[i])) continue;
+      var r=inputs[i].getBoundingClientRect();
+      if(r.height>0 && cy>=r.top-30 && cy<=r.bottom+30) return inputs[i];
+    }
+    return null;
+  }
+  function placeholderInBand(cy){
+    var cand=document.querySelectorAll('div, span, uni-input, input');
+    for(var i=0;i<cand.length;i++){
+      var ctxt=((cand[i].textContent||'')+'').replace(/\s+/g,'');
+      var cph=((cand[i].getAttribute && cand[i].getAttribute('placeholder'))||'');
+      if(ctxt.indexOf('请输入VIN')<0 && cph.indexOf('VIN')<0) continue;
+      var cr=cand[i].getBoundingClientRect();
+      if(cr.height>0 && cr.height<=100 && cy>=cr.top-30 && cy<=cr.bottom+30) return true;
+    }
+    return false;
+  }
+  // 点按真正落进的 VIN 输入框（uni-app 点中占位 div 时向上找同容器 input）
+  function tappedVinInput(el){
+    var cur=el;
+    for(var depth=0; depth<6 && cur; depth++){
+      if(whIsVinInput(cur)) return cur;
+      var r=cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+      if(r && r.height>0 && r.height<=160 && cur.querySelectorAll){
+        var inputs=cur.querySelectorAll('input, textarea');
+        for(var i=0;i<inputs.length;i++) if(whIsVinInput(inputs[i])) return inputs[i];
+      }
+      cur=cur.parentElement;
+    }
+    return null;
+  }
   document.addEventListener('touchend', function(e){
+    if(e && !e.isTrusted) return;
     var touch=e.changedTouches && e.changedTouches[0];
     if(!touch) return;
     var cx=touch.clientX, cy=touch.clientY;
-    if(labelBand('电检库位', cy) || labelBand('库位', cy)) return;
-    var vinBand = labelBand('VIN', cy) || labelBand('车架', cy) || labelBand('扫VIN码', cy);
-    var el=document.elementFromPoint(cx, cy);
-    var input = el && el.tagName==='INPUT' ? el : null;
-    var vinInput = input && /VIN|车架/i.test(input.placeholder||'');
-    if(!vinBand && !vinInput) return;
-    if(cx >= window.innerWidth * 0.72){
+    var el=document.elementFromPoint(cx, cy) || e.target;
+    if(whExcludedTap(el, cy)) return;
+    var bandInput=vinInputInBand(cy);
+    var scanRow=labelBand('扫VIN码', cy);
+    var redBox=cx >= window.innerWidth * 0.72;
+    if(!bandInput && !scanRow && !(redBox && placeholderInBand(cy))) return;
+    if(redBox){
       e.preventDefault(); e.stopPropagation();
+      if(el && el.blur) el.blur();
+      if(Date.now()-lastScanAt<800) return;
+      lastScanAt=Date.now();
       WhBridge.scan();
-    } else if(window.__whLastVin){
-      e.preventDefault(); e.stopPropagation();
-      var target = vinInput ? input :
-        [].slice.call(document.querySelectorAll('input')).find(function(i){
-          return /VIN|车架/i.test(i.placeholder||''); });
-      if(target) whFillInto(target, window.__whLastVin);
+      return;
     }
+    // 左侧：点进 VIN 输入框（或移车待检扫VIN码行）才自动填，其它位置不填
+    var target=tappedVinInput(el);
+    if(!target && scanRow) target=bandInput;
+    if(!target) return;
+    var pm=((document.body.innerText||'')+'').match(/[A-HJ-NPR-Z0-9]{17}/);
+    var fillVin=window.__whLastVin || (pm ? pm[0] : '');
+    if(!fillVin) return;
+    e.preventDefault(); e.stopPropagation();
+    if(fillVin===lastAutoFillVin && Date.now()-lastAutoFillAt<3000) return;
+    lastAutoFillVin=fillVin; lastAutoFillAt=Date.now();
+    whFillInto(target, fillVin);
   }, true);
 })();
 """
