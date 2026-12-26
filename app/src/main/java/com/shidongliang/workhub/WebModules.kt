@@ -216,6 +216,8 @@ fun makeWebView(context: Context, desktopUa: Boolean = false): WebView {
     }
     CookieManager.getInstance().setAcceptCookie(true)
     CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+    wv.isNestedScrollingEnabled = true
+    wv.overScrollMode = android.view.View.OVER_SCROLL_IF_CONTENT_SCROLLS
     wv.webChromeClient = WebChromeClient()
     return wv
 }
