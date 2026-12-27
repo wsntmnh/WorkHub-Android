@@ -256,7 +256,16 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
               var cands=[];
               document.querySelectorAll('button,div,span,a').forEach(function(b){
                 if((b.innerText||'').trim()===name) cands.push(b);});
-              if(cands.length>(pre[name]||0)){ var cb=cands[cands.length-1]; cb.click(); cb.dispatchEvent(new TouchEvent('touchend',{bubbles:true})); clicked[name]=true; return true; }
+              if(cands.length>(pre[name]||0)){ var cb=cands[cands.length-1];
+              var chain=[cb]; var cur=cb;
+              for(var lv=0;lv<4&&cur.parentElement;lv++){cur=cur.parentElement;chain.push(cur);}
+              chain.forEach(function(el){
+                var r=el.getBoundingClientRect(); var x=r.left+r.width/2, y=r.top+r.height/2;
+                ['pointerdown','mousedown','touchstart','pointerup','mouseup','touchend','click'].forEach(function(type){
+                  var ev; try{ ev=new PointerEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,pointerId:1}); }catch(e){ ev=new MouseEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y}); }
+                  el.dispatchEvent(ev);});
+                if(el.click) el.click();
+              }); clicked[name]=true; return true; }
               return false;
             }
             if(tryClick('选择')) acted=true;
