@@ -323,6 +323,12 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                             }
                         }
                     }
+                    if (!done && pendingChain != null) {
+                        val parent = if (pendingChain == "下线驳运") "下线管理" else "入库管理"
+                        val child = pendingChain!!
+                        pendingChain = null
+                        gotoShortcut(parent, child) { fillAndConfirm(lastVin6) }
+                    }
                 }
             }
         }
