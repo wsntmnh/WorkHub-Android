@@ -239,13 +239,32 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
 
     fun eval(js: String) { webView.post { webView.evaluateJavascript(js, null) } }
     fun fillAndConfirm(vin6: String) {
+        // 对齐 iOS：填入前记录已有按钮，只点填入后新出现的 选择→开始驳运，无弹窗点新确认，每种一次
         eval("""(function(){ $JS_FILL_INTO
           var el=whFindVinInput();
           if(!el) return;
+          var pre={};
+          document.querySelectorAll('button,div,span,a').forEach(function(b){
+            var t=(b.innerText||'').trim();
+            if(['确认','选择','开始驳运'].indexOf(t)>=0) pre[t]=(pre[t]||0)+1;});
           whFillInto(el, '$vin6');
-          setTimeout(function(){ whClickText(['确认']); }, 500);
-          setTimeout(function(){ whClickText(['选择']); }, 1100);
-          setTimeout(function(){ whClickText(['开始驳运']); }, 1800);
+          var clicked={}, waited=0, lastAct=0;
+          var timer=setInterval(function(){
+            waited+=200; var acted=false;
+            function tryClick(name){
+              if(clicked[name]) return false;
+              var cands=[];
+              document.querySelectorAll('button,div,span,a').forEach(function(b){
+                if((b.innerText||'').trim()===name && b.offsetParent!==null) cands.push(b);});
+              if(cands.length>(pre[name]||0)){ cands[cands.length-1].click(); clicked[name]=true; return true; }
+              return false;
+            }
+            if(tryClick('选择')) acted=true;
+            else if(clicked['选择'] && tryClick('开始驳运')) acted=true;
+            else if(!clicked['选择'] && tryClick('确认')) acted=true;
+            if(acted) lastAct=waited;
+            if(clicked['开始驳运'] || waited>10000 || (waited-lastAct>3500 && (clicked['确认']||clicked['选择'])) || (!clicked['确认']&&!clicked['选择']&&waited>3000)) clearInterval(timer);
+          },200);
         })();""")
     }
     fun gotoShortcut(parent: String, child: String, after: (() -> Unit)? = null) {
