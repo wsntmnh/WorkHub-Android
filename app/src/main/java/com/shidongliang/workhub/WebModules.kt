@@ -298,8 +298,15 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                 saveWarehouseRecord(context, "上汽仓储", vin)
                 // 当前在入库扫描/下线扫描页则成功后进对应驳运（轮询成功提示含后6位）
                 eval("""(function(){ var t=document.body.innerText||'';
+                  var lines=t.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean);
+                  var rel=[]; for(var n=0;n<lines.length;n++) if(lines[n].indexOf('扫描成功')>=0) rel.push(lines.slice(n,n+8).join('|'));
+                  window.__whSig=rel.join('||');
                   document.querySelectorAll('div,span,p,li,td,section').forEach(function(el){
-                    if((el.innerText||'').indexOf('扫描成功')>=0) el.setAttribute('data-wh-old','1');});
+                    var et=(el.innerText||'').replace(/\s+/g,'');
+                    if(et.indexOf('扫描成功')<0||et.length>240) return;
+                    var childHas=false;
+                    for(var ch=0;ch<el.children.length;ch++) if(((el.children[ch].innerText||'').replace(/\s+/g,'')).indexOf('扫描成功')>=0) childHas=true;
+                    if(!childHas) el.setAttribute('data-wh-old','1');});
                   WhBridge.event(t.indexOf('下线扫描')>=0?'offline':(t.indexOf('入库扫描')>=0?'inbound':'other'));
                 })();""")
                 fillAndConfirm(lastVin6)
@@ -311,7 +318,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                             delay(500)
                             var success = false
                             webView.evaluateJavascript(
-                                "(function(){ var f=false; document.querySelectorAll('div,span,p,li,td,section').forEach(function(el){ if((el.innerText||'').indexOf('扫描成功')>=0 && !el.getAttribute('data-wh-old') && (document.body.innerText||'').indexOf('$lastVin6')>=0) f=true; }); return f; })();"
+                                "(function(){ var t=document.body.innerText||''; var lines=t.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean); var rel=[]; for(var n=0;n<lines.length;n++) if(lines[n].indexOf('扫描成功')>=0) rel.push(lines.slice(n,n+8).join('|')); var sig=rel.join('||'); if(sig && sig!==window.__whSig) return true; if(sig.toUpperCase().indexOf('$lastVin6')>=0 && sig!==window.__whSig) return true; var f=false; document.querySelectorAll('div,span,p,li,td,section').forEach(function(el){ var et=(el.innerText||'').replace(/\s+/g,''); if(et.indexOf('扫描成功')<0||et.length>240) return; var childHas=false; for(var ch=0;ch<el.children.length;ch++) if(((el.children[ch].innerText||'').replace(/\s+/g,'')).indexOf('扫描成功')>=0) childHas=true; if(!childHas && !el.getAttribute('data-wh-old')) f=true; }); return f; })();"
                             ) { r -> success = r == "true" }
                             delay(200)
                             if (success && pendingChain != null) {
