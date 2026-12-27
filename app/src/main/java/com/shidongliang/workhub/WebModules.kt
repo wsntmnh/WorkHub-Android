@@ -332,7 +332,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                 scope.launch {
                     // 轮询成功提示最多 12 秒，成功后退管理再进驳运自动填
                     var done = false
-                    repeat(24) {
+                    repeat(10) {
                         if (!done) {
                             delay(500)
                             var success = false
@@ -349,9 +349,9 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                             }
                         }
                     }
-                    if (!done && pendingChain != null) {
-                        val parent = if (pendingChain == "下线驳运") "下线管理" else "入库管理"
-                        val child = pendingChain!!
+                    if (!done) {
+                        val child = pendingChain ?: "下线驳运"
+                        val parent = if (child == "下线驳运") "下线管理" else "入库管理"
                         pendingChain = null
                         gotoShortcut(parent, child) { fillAndConfirm(lastVin6) }
                     }
