@@ -255,8 +255,8 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
               if(clicked[name]) return false;
               var cands=[];
               document.querySelectorAll('button,div,span,a').forEach(function(b){
-                if((b.innerText||'').trim()===name && b.offsetParent!==null) cands.push(b);});
-              if(cands.length>(pre[name]||0)){ cands[cands.length-1].click(); clicked[name]=true; return true; }
+                if((b.innerText||'').trim()===name) cands.push(b);});
+              if(cands.length>(pre[name]||0)){ var cb=cands[cands.length-1]; cb.click(); cb.dispatchEvent(new TouchEvent('touchend',{bubbles:true})); clicked[name]=true; return true; }
               return false;
             }
             if(tryClick('选择')) acted=true;
