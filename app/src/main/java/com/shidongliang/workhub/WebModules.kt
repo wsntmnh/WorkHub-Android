@@ -332,7 +332,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                 scope.launch {
                     // 轮询成功提示最多 12 秒，成功后退管理再进驳运自动填
                     var done = false
-                    repeat(10) {
+                    repeat(4) {
                         if (!done) {
                             delay(500)
                             var success = false
