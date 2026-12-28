@@ -9,7 +9,9 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.widget.Toast
+import android.webkit.WebView
+import android.widget.ToastClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -347,6 +349,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                     if(!childHas) el.setAttribute('data-wh-old','1');});
                   WhBridge.event(t.indexOf('下线扫描')>=0?'offline':(t.indexOf('入库扫描')>=0?'inbound':'other'));
                 })();""")
+                Toast.makeText(context, "识别成功 "+myVin6, Toast.LENGTH_SHORT).show()
                 fillAndConfirm(myVin6, myToken, "scan")
                 scope.launch {
                     // 轮询成功提示最多 12 秒，成功后退管理再进驳运自动填
