@@ -139,7 +139,7 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                         provider.unbindAll()
                         cameraRef[0] = provider.bindToLifecycle(
                             lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
-                        previewView.previewStreamState.observe(lifecycleOwner) { st -> if (st == PreviewView.StreamState.STREAMING) previewView.alpha = 1f }
+                        previewView.postDelayed({ previewView.alpha = 1f }, 250)
                         previewView.postDelayed({ focusAt(previewView.width / 2f, previewView.height / 2f) }, 300)
                     } catch (e: Exception) { hint = "相机打开失败：${e.message}" }
                 }, ContextCompat.getMainExecutor(ctx))
