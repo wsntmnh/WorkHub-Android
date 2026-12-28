@@ -41,12 +41,12 @@ import java.util.Locale
 const val JS_FILL_INTO = """
 function whFillInto(el, v, noBlur){
   try{
-    el.focus();
+    try{ el.setAttribute('inputmode','none'); }catch(e){}
     var proto = el.tagName==='TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     var setter = Object.getOwnPropertyDescriptor(proto,'value');
     if(setter && setter.set) setter.set.call(el, v); else el.value=v;
     el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:v}));
-    if(!noBlur) el.blur();
+    try{ el.blur(); if(document.activeElement) document.activeElement.blur(); }catch(e){}
   }catch(e){}
 }
 function whVisible(el){
