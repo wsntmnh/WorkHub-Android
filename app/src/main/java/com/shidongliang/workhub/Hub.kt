@@ -251,7 +251,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean, onOpen: (Int) -> Unit,
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.4.0 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.4.1 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
