@@ -249,6 +249,9 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
     fun fillAndConfirm(vin6: String) {
         // 对齐 iOS：填入前记录已有按钮，只点填入后新出现的 选择→开始驳运，无弹窗点新确认，每种一次
         eval("""(function(){ $JS_FILL_INTO
+          var lockKey='$vin6|'+location.hash;
+          if(window.__whFillLock===lockKey && Date.now()-(window.__whFillAt||0)<20000) return;
+          window.__whFillLock=lockKey; window.__whFillAt=Date.now();
           var el=whFindVinInput();
           if(!el) return;
           var pre={};
@@ -277,7 +280,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
               return false;
             }
             if(tryClick('选择')) acted=true;
-            else if(clicked['选择'] && tryClick('开始驳运')) acted=true;
+            else if(clicked['选择'] && document.body.innerText.indexOf('结束驳运')<0 && tryClick('开始驳运')) acted=true;
             else if(!clicked['选择'] && tryClick('确认')) acted=true;
             if(acted) lastAct=waited;
             if(clicked['开始驳运'] || waited>10000 || (waited-lastAct>3500 && (clicked['确认']||clicked['选择'])) || (!clicked['确认']&&!clicked['选择']&&waited>3000)) clearInterval(timer);
