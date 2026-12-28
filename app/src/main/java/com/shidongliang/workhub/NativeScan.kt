@@ -72,7 +72,6 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
         } catch (e: Exception) { }
     }
     // 只初始+点击对焦，持续AF由相机默认，定时重对焦会来回糊焦
-    }
 
     Box(Modifier.fillMaxSize().background(Color.Black).zIndex(10f)) {
         if (hasPermission) {
