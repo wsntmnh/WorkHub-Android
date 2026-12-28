@@ -264,7 +264,7 @@ private fun SideSwitcher(active: Int, onScan: () -> Unit, onSwitch: (Int) -> Uni
     var offsetY by remember { mutableFloatStateOf(0f) }
     var dragY by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(expanded) { if (expanded) { delay(3000); expanded = false } }
-    Box(Modifier.fillMaxSize().zIndex(5f), contentAlignment = Alignment.CenterEnd) {
+    Box(Modifier.width(90.dp).fillMaxHeight().align(Alignment.CenterEnd).zIndex(5f), contentAlignment = Alignment.CenterEnd) {
         AnimatedVisibility(expanded,
             enter = slideInHorizontally { it } + fadeIn(),
             exit = slideOutHorizontally { it } + fadeOut()) {
