@@ -645,8 +645,8 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
             ToolChip("刷新") { webView.reload() }
         }
         if (diagOn) {
-            Column(Modifier.align(Alignment.TopStart).zIndex(3f)
-                .padding(top = 62.dp, start = 8.dp, end = 8.dp)
+            Column(Modifier.align(Alignment.BottomStart).zIndex(3f)
+                .padding(bottom = 18.dp, start = 8.dp, end = 8.dp)
                 .background(Color.Black.copy(alpha = 0.68f), RoundedCornerShape(8.dp))
                 .padding(horizontal = 8.dp, vertical = 5.dp)) {
                 Text(diagText, color = Color.White, fontSize = 11.sp, lineHeight = 14.sp)
