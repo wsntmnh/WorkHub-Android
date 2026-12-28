@@ -127,6 +127,174 @@ function whExcludedTap(target, cy){
 }
 """
 
+
+// 跳转（移植 iOS quickNavigate viaParent）：先点左上返回退回管理页
+// （标题=父项且子项可见才算到管理页），再逐层点击子项并校验标题到达。
+// 旧版只 whClickText(父项) 再 whClickText(子项)：在下线扫描页两者都不存在，
+// 从未退回管理页，所以永远跳不过去；且点击返回 true 就当到达、立刻填值。
+const val JS_GOTO = """
+function whNorm(t){ return ((t||'')+'').replace(/[\s\u00a0\u3000]+/g,''); }
+function whFindText(text){
+  var want=whNorm(text), best=null, bestScore=null;
+  var els=document.querySelectorAll('a,button,div,span,li,p,td,section,article,[role="button"]');
+  for(var i=0;i<els.length;i++){
+    var el=els[i], t=whNorm(el.innerText||el.textContent||'');
+    if(!t) continue;
+    var exact=(t===want);
+    if(!exact && t.indexOf(want)<0) continue;
+    if(!exact && t.length>want.length+6) continue;
+    if(!whVisible(el)) continue;
+    var r=el.getBoundingClientRect();
+    var score=[exact?0:1, t.length, r.width*r.height];
+    if(!bestScore || score[0]<bestScore[0] ||
+       (score[0]===bestScore[0] && (score[1]<bestScore[1] ||
+        (score[1]===bestScore[1] && score[2]<bestScore[2])))){ best=el; bestScore=score; }
+  }
+  return best;
+}
+function whPageMark(){ try{ return location.href+'|'+whNorm((document.body&&document.body.innerText)||'').slice(0,300); }catch(e){ return ''; } }
+function whFire(el,type,x,y){
+  var ev=null;
+  try{
+    if(type.indexOf('pointer')===0 && window.PointerEvent)
+      ev=new PointerEvent(type,{bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,screenX:x,screenY:y,pointerId:1,pointerType:'touch',isPrimary:true,button:0,buttons:1});
+    else if(type.indexOf('touch')===0 && window.TouchEvent){
+      var touch=null;
+      try{ touch=new Touch({identifier:1,target:el,clientX:x,clientY:y,screenX:x,screenY:y,pageX:x,pageY:y}); }catch(e){}
+      var touches=touch?[touch]:[];
+      ev=new TouchEvent(type,{bubbles:true,cancelable:true,composed:true,
+        touches:(type==='touchend'?[]:touches),targetTouches:(type==='touchend'?[]:touches),changedTouches:touches});
+    } else if(window.MouseEvent)
+      ev=new MouseEvent(type,{bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,screenX:x,screenY:y,button:0,buttons:1,view:window});
+  }catch(e){ ev=null; }
+  if(!ev){ ev=document.createEvent('Event'); ev.initEvent(type,true,true); try{ev.clientX=x;ev.clientY=y;}catch(e){} }
+  try{ el.dispatchEvent(ev); }catch(e){}
+}
+function whFireTap(el){
+  try{ el.scrollIntoView({block:'center'}); }catch(e){}
+  var r=el.getBoundingClientRect(), x=r.left+r.width/2, y=r.top+r.height/2;
+  ['pointerdown','mousedown','touchstart','pointerup','mouseup','touchend','click']
+    .forEach(function(t){ whFire(el,t,x,y); });
+}
+function whSleep(ms){ return new Promise(function(r){ setTimeout(r,ms); }); }
+// 目标+elementFromPoint+祖先逐层点，每层点完轮询 check，生效即停（防多层重复触发）
+async function whTapChain(el, check){
+  var chain=[];
+  function push(c){ if(c && whVisible(c) && chain.indexOf(c)<0 && c.tagName!=='BODY' && c.tagName!=='HTML') chain.push(c); }
+  push(el);
+  try{
+    el.scrollIntoView({block:'center'});
+    var er=el.getBoundingClientRect();
+    push(document.elementFromPoint(er.left+er.width/2, er.top+er.height/2));
+  }catch(e){}
+  var cur=el, levels=0;
+  while(cur && levels<4){ push(cur); cur=cur.parentElement; levels++; }
+  try{
+    var base=el.getBoundingClientRect(), baseArea=Math.max(base.width*base.height,1);
+    var anc=el.parentElement, depth=0;
+    while(anc && depth<6){
+      var ar=anc.getBoundingClientRect();
+      if(ar.width*ar.height>=baseArea*6 && ar.width>=120){ push(anc); break; }
+      anc=anc.parentElement; depth++;
+    }
+  }catch(e){}
+  chain=chain.slice(0,7);
+  for(var i=0;i<chain.length;i++){
+    whFireTap(chain[i]);
+    if(check()) return true;
+    var waited=0;
+    while(waited<400){ await whSleep(40); waited+=40; if(check()) return true; }
+  }
+  return check();
+}
+function whTopTitleIs(wantText){
+  var want=whNorm(wantText);
+  var sels=['.van-nav-bar__title','[class*="nav-bar__title"]','[class*="navbar__title"]',
+            '[class*="navBar__title"]','[class*="nav-title"]','[class*="page-title"]',
+            '[class*="header-title"]','.van-nav-bar .van-ellipsis'];
+  for(var si=0;si<sels.length;si++){
+    var els=[]; try{ els=document.querySelectorAll(sels[si]); }catch(e){}
+    for(var i=0;i<els.length;i++)
+      if(whVisible(els[i]) && whNorm(els[i].innerText||els[i].textContent||'')===want) return true;
+  }
+  var topLimit=(window.innerHeight||0)*0.18;
+  var all=document.querySelectorAll('div,span,p,h1,h2,h3,header,nav,section,a');
+  for(var j=0;j<all.length;j++){
+    if(whNorm(all[j].innerText||all[j].textContent||'')!==want) continue;
+    if(!whVisible(all[j])) continue;
+    var r=all[j].getBoundingClientRect();
+    if(r.top<0||r.top>topLimit) continue;
+    if((parseFloat(getComputedStyle(all[j]).fontSize)||0)>=14) return true;
+  }
+  return false;
+}
+async function whGoBack(){
+  var sels=['.van-nav-bar__left','.van-icon-arrow-left','[class*="nav-bar__left"]',
+            '[class*="icon-arrow-left"]','.van-nav-bar .van-icon'];
+  for(var s2=0;s2<sels.length;s2++){
+    var els=[]; try{ els=document.querySelectorAll(sels[s2]); }catch(e){}
+    for(var i=0;i<els.length;i++){
+      if(!whVisible(els[i])) continue;
+      var before=whPageMark();
+      var ok=await whTapChain(els[i], function(){ return whPageMark()!==before; });
+      return ok;
+    }
+  }
+  try{
+    var beforeH=whPageMark();
+    history.back();
+    var waited=0;
+    while(waited<=1000){ await whSleep(40); waited+=40; if(whPageMark()!==beforeH) return true; }
+  }catch(e){}
+  return false;
+}
+async function whWaitChild(child, timeoutMs){
+  var waited=0;
+  while(waited<=timeoutMs){
+    var el=whFindText(child);
+    if(el) return el;
+    await whSleep(40); waited+=40;
+  }
+  return null;
+}
+// viaParent 跳转主流程，结果写 window.__whGotoResult 供原生轮询
+async function whGotoViaParent(parent, child){
+  window.__whGotoResult='running';
+  try{
+    var deadline=Date.now()+9000, backs=0, visitedParent=false;
+    while(Date.now()<deadline){
+      if(!visitedParent){
+        if(whTopTitleIs(parent) && whFindText(child)){ visitedParent=true; }
+        else if(whTopTitleIs(parent)){
+          var w=await whWaitChild(child,1500);
+          if(!w){ window.__whGotoResult='child-notfound'; return; }
+          visitedParent=true;
+        } else if(whFindText(parent) && !whFindVinInput() && !whTopTitleIs(child)){
+          var pEl=whFindText(parent), bP=whPageMark();
+          await whTapChain(pEl, function(){ return whTopTitleIs(parent)||whPageMark()!==bP; });
+          await whSleep(150); continue;
+        } else {
+          if(backs>=3){ window.__whGotoResult='parent-notfound'; return; }
+          backs++;
+          await whGoBack();
+          await whSleep(150); continue;
+        }
+      }
+      var childEl=whFindText(child);
+      if(childEl){
+        var ok=await whTapChain(childEl, function(){ return whTopTitleIs(child); });
+        // 路由记忆：到达后记住 hash 路由，下次可直达校验
+        if(ok){ try{ localStorage.setItem('whRoute:'+child, location.href); }catch(e){} }
+        window.__whGotoResult=ok?'ok':'child-no-reaction';
+        return;
+      }
+      await whSleep(100);
+    }
+    window.__whGotoResult='timeout';
+  }catch(e){ window.__whGotoResult='error:'+e; }
+}
+"""
+
 /** 登录捕获+自动登录：手动登录成功（离开登录页）后才存；有保存凭据且在登录页则填入点登录，
  *  每页最多点 3 次防锁定；有验证码输入框时只填账号密码不点，等 Ws 手动输验证码。 */
 fun jsLogin(slot: String, cred: Pair<String, String>?): String {
@@ -226,7 +394,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
     val context = LocalContext.current
     var scanning by remember { mutableStateOf(false) }
     var showShortcuts by remember { mutableStateOf(false) }
-    var pendingChain by remember { mutableStateOf<String?>(null) } // 入库驳运/下线驳运
+    val pendingChainRef = remember { arrayOfNulls<String>(1) } // 入库驳运/下线驳运（普通引用，避免状态捕获竞态）
     var lastVin6 by remember { mutableStateOf("") }
     var chainToken by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
@@ -269,25 +437,32 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
         })();""")
     }
     fun gotoShortcut(parent: String, child: String, token: Int = -1, after: (() -> Unit)? = null) {
+        // 移植 iOS viaParent：JS 内退回管理页→点子项→校验标题到达，
+        // 原生只轮询结果；到达才回调填值，失败 toast 不再假装成功。
         scope.launch {
-            eval("(function(){ $JS_FILL_INTO whClickText(['$parent']); })();")
-            repeat(12) {
+            eval("(function(){ $JS_FILL_INTO $JS_GOTO whGotoViaParent('$parent','$child'); })();")
+            var result = ""
+            repeat(60) {
                 if (token >= 0 && token != chainToken) return@launch
-                delay(600)
-                var done = false
-                webView.evaluateJavascript(
-                    "(function(){ $JS_FILL_INTO return whClickText(['$child','${child.replace("（", "(").replace("）", ")")}']); })();"
-                ) { r -> done = r == "true" }
-                delay(300)
-                if (done) { after?.invoke(); return@launch }
+                delay(250)
+                webView.evaluateJavascript("window.__whGotoResult||''") { r ->
+                    result = r?.trim('"') ?: ""
+                }
+                delay(60)
+                if (result == "ok") { after?.invoke(); return@launch }
+                if (result.isNotEmpty() && result != "running") {
+                    Toast.makeText(context, "打开$child 失败($result)，请手动点", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
             }
+            Toast.makeText(context, "打开$child 超时，请手动点", Toast.LENGTH_SHORT).show()
         }
     }
 
     LaunchedEffect(Unit) {
         webView.addJavascriptInterface(WhBridge(context, "vwms",
             onScan = { scanning = true }, onEvent = { name ->
-                pendingChain = when (name) { "offline" -> "下线驳运"; "inbound" -> "入库驳运"; else -> null }
+                pendingChainRef[0] = when (name) { "offline" -> "下线驳运"; "inbound" -> "入库驳运"; else -> null }
             }), "WhBridge")
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
@@ -337,20 +512,33 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                 fillAndConfirm(myVin6, myToken, "scan")
                 scope.launch {
                     // 轮询成功提示最多 12 秒，成功后退管理再进驳运自动填
+                    val pollStart = System.currentTimeMillis()
                     var done = false
                     repeat(20) {
                         if (!done) {
                             delay(500)
                             var success = false
+                            // 成功三路（对齐 iOS）：签名变化含本次VIN6 / 出现未标记新成功元素 /
+                            // 同签名含VIN6且已等≥4秒（同车重扫页面不重渲染兜底）
                             webView.evaluateJavascript(
-                                "(function(){ var t=document.body.innerText||''; var lines=t.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean); var rel=[]; for(var n=0;n<lines.length;n++) if(lines[n].indexOf('扫描成功')>=0) rel.push(lines.slice(n,n+8).join('|')); var sig=rel.join('||'); return sig && sig!==window.__whSig && sig.toUpperCase().indexOf('$myVin6')>=0; })();"
+                                "(function(){ var t=document.body.innerText||''; var lines=t.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean); var rel=[]; for(var n=0;n<lines.length;n++) if(lines[n].indexOf('扫描成功')>=0) rel.push(lines.slice(n,n+8).join('|')); var sig=rel.join('||'); var hasVin=sig.toUpperCase().indexOf('$myVin6')>=0; var hasNew=false; document.querySelectorAll('div,span,p,li,td,section').forEach(function(el){ var et=(el.innerText||'').replace(/\s+/g,''); if(et.indexOf('扫描成功')<0||et.length>240) return; var childHas=false; for(var ch=0;ch<el.children.length;ch++) if(((el.children[ch].innerText||'').replace(/\s+/g,'')).indexOf('扫描成功')>=0) childHas=true; if(!childHas && !el.getAttribute('data-wh-old')) hasNew=true; }); return !!sig && hasVin && (sig!==window.__whSig || hasNew); })();"
                             ) { r -> success = r == "true" }
                             delay(200)
-                            if (success && pendingChain != null && myToken == chainToken) {
+                            if (!success) {
+                                // 同签名兜底：等满约4秒后成功信息仍含本次VIN6
+                                var sameSig = false
+                                webView.evaluateJavascript(
+                                    "(function(){ var t=document.body.innerText||''; return t.indexOf('扫描成功')>=0 && t.toUpperCase().indexOf('$myVin6')>=0; })();"
+                                ) { r -> sameSig = r == "true" }
+                                delay(60)
+                                // repeat 计数不可见，用时间戳：首次轮询记时
+                                if (sameSig && System.currentTimeMillis() - pollStart > 4000) success = true
+                            }
+                            if (success && pendingChainRef[0] != null && myToken == chainToken) {
                                 done = true
-                                val parent = if (pendingChain == "下线驳运") "下线管理" else "入库管理"
-                                val child = pendingChain!!
-                                pendingChain = null
+                                val parent = if (pendingChainRef[0] == "下线驳运") "下线管理" else "入库管理"
+                                val child = pendingChainRef[0]!!
+                                pendingChainRef[0] = null
                                 gotoShortcut(parent, child, myToken) { if (myToken == chainToken) fillAndConfirm(myVin6, myToken, "transfer") }
                             }
                         }
@@ -375,8 +563,8 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                     for ((parent, child) in items) {
                         TextButton(onClick = {
                             showShortcuts = false
-                            if (child == "入库扫描") pendingChain = "入库驳运"
-                            if (child == "下线扫描") pendingChain = "下线驳运"
+                            if (child == "入库扫描") pendingChainRef[0] = "入库驳运"
+                            if (child == "下线扫描") pendingChainRef[0] = "下线驳运"
                             gotoShortcut(parent, child)
                         }) { Text(child) }
                     }
