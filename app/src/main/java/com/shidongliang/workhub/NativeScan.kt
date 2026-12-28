@@ -71,19 +71,13 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
             cam.cameraControl.startFocusAndMetering(action)
         } catch (e: Exception) { }
     }
-    // 中心点持续自动对焦：每 2 秒重新对焦中心，防糊焦识别慢
-    LaunchedEffect(hasPermission) {
-        while (hasPermission && !done.get()) {
-            val pv = previewRef[0]
-            if (pv != null && pv.width > 0) focusAt(pv.width / 2f, pv.height / 2f)
-            kotlinx.coroutines.delay(2000)
-        }
+    // 只初始+点击对焦，持续AF由相机默认，定时重对焦会来回糊焦
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black).zIndex(10f)) {
         if (hasPermission) {
             AndroidView(factory = { ctx ->
-                val previewView = PreviewView(ctx).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE; setBackgroundColor(android.graphics.Color.BLACK) }
+                val previewView = PreviewView(ctx).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE; scaleType = PreviewView.ScaleType.FILL_CENTER; setBackgroundColor(android.graphics.Color.BLACK); alpha = 0f }
                 previewRef[0] = previewView
                 // 点击对焦
                 previewView.setOnTouchListener { _, ev ->
@@ -93,7 +87,7 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                 val providerFuture = ProcessCameraProvider.getInstance(ctx)
                 providerFuture.addListener({
                     val provider = providerFuture.get()
-                    val preview = Preview.Builder().setResolutionSelector(ResolutionSelector.Builder().setResolutionStrategy(ResolutionStrategy(CamSize(1920,1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()).build()
+                    val preview = Preview.Builder().setResolutionSelector(ResolutionSelector.Builder().setResolutionStrategy(ResolutionStrategy(CamSize(1280,720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()).build()
                         .also { it.setSurfaceProvider(previewView.surfaceProvider) }
                     val analysis = ImageAnalysis.Builder().setResolutionSelector(ResolutionSelector.Builder().setResolutionStrategy(ResolutionStrategy(CamSize(1280,720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build())
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -101,8 +95,7 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                     val barcodeScanner = BarcodeScanning.getClient(
                         BarcodeScannerOptions.Builder().setBarcodeFormats(
                             Barcode.FORMAT_QR_CODE, Barcode.FORMAT_CODE_128,
-                            Barcode.FORMAT_CODE_39, Barcode.FORMAT_DATA_MATRIX,
-                            Barcode.FORMAT_PDF417, Barcode.FORMAT_AZTEC).build())
+                            Barcode.FORMAT_DATA_MATRIX).build())
                     val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
                     var lastOcr: String? = null
                     var lastOcrAt = 0L
@@ -122,7 +115,7 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                                 }
                                 // 条码没有再 OCR 钢印（节流 250ms，条码每帧优先加速）
                                 val nowMs2 = System.currentTimeMillis()
-                                if (nowMs2 - lastOcrRunAt < 250) { proxy.close(); return@addOnSuccessListener }
+                                if (nowMs2 - lastOcrRunAt < 400) { proxy.close(); return@addOnSuccessListener }
                                 lastOcrRunAt = nowMs2
                                 ocr.process(image)
                                     .addOnSuccessListener { text ->
@@ -146,7 +139,8 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                         provider.unbindAll()
                         cameraRef[0] = provider.bindToLifecycle(
                             lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
-                        previewView.post { focusAt(previewView.width / 2f, previewView.height / 2f) }
+                        previewView.previewStreamState.observe(lifecycleOwner) { st -> if (st == PreviewView.StreamState.STREAMING) previewView.alpha = 1f }
+                        previewView.postDelayed({ focusAt(previewView.width / 2f, previewView.height / 2f) }, 300)
                     } catch (e: Exception) { hint = "相机打开失败：${e.message}" }
                 }, ContextCompat.getMainExecutor(ctx))
                 previewView
