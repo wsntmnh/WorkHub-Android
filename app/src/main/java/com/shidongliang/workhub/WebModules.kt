@@ -68,7 +68,14 @@ function whClickText(texts){
   var els=document.querySelectorAll('button,a,div,span,li');
   for(var i=0;i<els.length;i++){
     var t=(els[i].innerText||'').trim();
-    if(texts.indexOf(t)>=0 && whVisible(els[i])){ els[i].click(); return true; }
+    if(texts.indexOf(t)>=0 && whVisible(els[i])){ var chain=[els[i]]; var cur=els[i];
+      for(var lv=0;lv<4&&cur.parentElement;lv++){cur=cur.parentElement;chain.push(cur);}
+      chain.forEach(function(el){ var r=el.getBoundingClientRect(); var x=r.left+r.width/2, y=r.top+r.height/2;
+        ['pointerdown','mousedown','touchstart','pointerup','mouseup','touchend','click'].forEach(function(type){
+          var ev; try{ ev=new PointerEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,pointerId:1}); }catch(e){ ev=new MouseEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y}); }
+          el.dispatchEvent(ev);});
+        if(el.click) el.click(); });
+      return true; }
   }
   return false;
 }
