@@ -249,9 +249,6 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
     fun fillAndConfirm(vin6: String) {
         // 对齐 iOS：填入前记录已有按钮，只点填入后新出现的 选择→开始驳运，无弹窗点新确认，每种一次
         eval("""(function(){ $JS_FILL_INTO
-          var lockKey='$vin6';
-          if(window.__whFillLock===lockKey && Date.now()-(window.__whFillAt||0)<60000) return;
-          window.__whFillLock=lockKey; window.__whFillAt=Date.now();
           var el=whFindVinInput();
           if(!el) return;
           var pre={};
