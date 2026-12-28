@@ -47,7 +47,7 @@ function whFillInto(el, v){
       var setter = Object.getOwnPropertyDescriptor(proto,'value');
       if(setter && setter.set) setter.set.call(el, v); else el.value=v;
     }
-    ['input','change'].forEach(function(t){
+    ['input'].forEach(function(t){
       el.dispatchEvent(new Event(t,{bubbles:true}));
       var node=el;
       for(var i=0;i<4 && node;i++){
