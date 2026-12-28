@@ -370,6 +370,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                         }
                     }
                     // 无成功不强制跳转（对齐iOS）
+                }
             }
         }
     }
