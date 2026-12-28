@@ -59,7 +59,7 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
     Box(Modifier.fillMaxSize().background(Color.Black).zIndex(10f)) {
         if (hasPermission) {
             AndroidView(factory = { ctx ->
-                val previewView = PreviewView(ctx)
+                val previewView = PreviewView(ctx).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE; setBackgroundColor(android.graphics.Color.BLACK) }
                 val providerFuture = ProcessCameraProvider.getInstance(ctx)
                 providerFuture.addListener({
                     val provider = providerFuture.get()
