@@ -61,10 +61,9 @@ function whClickText(texts){
     if(texts.some(function(x){return t===x||t.indexOf(x)>=0;}) && t.length<=30 && whVisible(els[i])){ var chain=[els[i]]; var cur=els[i];
       for(var lv=0;lv<4&&cur.parentElement;lv++){cur=cur.parentElement;chain.push(cur);}
       chain.forEach(function(el){ var r=el.getBoundingClientRect(); var x=r.left+r.width/2, y=r.top+r.height/2;
-        ['pointerdown','mousedown','touchstart','pointerup','mouseup','touchend','click'].forEach(function(type){
+        ['pointerdown','pointerup','click'].forEach(function(type){
           var ev; try{ ev=new PointerEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,pointerId:1}); }catch(e){ ev=new MouseEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y}); }
-          el.dispatchEvent(ev);});
-        if(el.click) el.click(); });
+          el.dispatchEvent(ev);}); });
       return true; }
   }
   return false;
@@ -518,6 +517,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
     var scanning by remember { mutableStateOf(false) }
     var showShortcuts by remember { mutableStateOf(false) }
     val pendingChainRef = remember { arrayOfNulls<String>(1) } // 入库驳运/下线驳运（普通引用，避免状态捕获竞态）
+    val lastScanRef = remember { arrayOf("", 0L) } // 同VIN防扫码回调双触发（新token会绕过JS阶段锁）
     var lastVin6 by remember { mutableStateOf("") }
     var chainToken by remember { mutableStateOf(0) }
     var diagOn by remember { mutableStateOf(true) }
@@ -535,7 +535,9 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
         // 对齐 iOS：填入前记录已有按钮，只点填入后新出现的 选择→开始驳运，无弹窗点新确认，每种一次
         eval("""(function(){ $JS_FILL_INTO $JS_ROUTE
           var stageKey='$token-$stage-$vin6';
-          if(window.__whStage===stageKey) return; window.__whStage=stageKey;
+          window.__whStages=window.__whStages||{};
+          if(window.__whStages[stageKey]) return; window.__whStages[stageKey]=true;
+          window.__whStage=stageKey;
           var el=whFindVinInput();
           window.__whFillState='$stage '+(el?'找到VIN框':'没找到VIN框');
           if(!el) return;
@@ -544,6 +546,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
           window.__whFillState='$stage 已填$vin6 值='+el.value;
           var clicked={}, waited=0, lastAct=0;
           var timer=setInterval(function(){
+            if(window.__whStage!==stageKey){ clearInterval(timer); return; }
             waited+=200; var acted=false;
             function tryClick(name){
               if(clicked[name]) return false;
@@ -554,18 +557,17 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
               var chain=[cb];
               chain.forEach(function(el){
                 var r=el.getBoundingClientRect(); var x=r.left+r.width/2, y=r.top+r.height/2;
-                ['pointerdown','mousedown','touchstart','pointerup','mouseup','touchend','click'].forEach(function(type){
+                ['pointerdown','pointerup','click'].forEach(function(type){
                   var ev; try{ ev=new PointerEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,pointerId:1}); }catch(e){ ev=new MouseEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y}); }
                   el.dispatchEvent(ev);});
-                if(el.click) el.click();
-              }); clicked[name]=true; window.__whFillState='$stage 已点'+name; return true; }
+              }); clicked[name]=true; window.__whFillState='$stage 已点'+name+'(一次)'; return true; }
               return false;
             }
             var resChanged = ('$stage'==='scan' && window.__whResultBase!==undefined
               && whResultSig()!==window.__whResultBase
               && whResultSig().toUpperCase().indexOf('$vin6')>=0);
             if(resChanged){ clicked['选择']=true; window.__whFillState='$stage 结果已出不点选择(防二次)'; clearInterval(timer); return; }
-            if('$stage'==='scan' && waited<900 && !clicked['选择']){ /* 等输入自动查询 */ }
+            if('$stage'==='scan' && waited<1800 && !clicked['选择']){ /* 等输入自动查询,结果先出就不点选择 */ }
             else if(tryClick('选择')) acted=true;
             else if(clicked['选择'] && document.body.innerText.indexOf('结束驳运')<0 && tryClick('开始驳运')) acted=true;
             else if(!clicked['选择'] && tryClick('确认')) acted=true;
@@ -656,6 +658,9 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
         if (scanning) {
             NativeScanOverlay(onCancel = { scanning = false }) { vin ->
                 scanning = false
+                val nowMs = System.currentTimeMillis()
+                if (vin == lastScanRef[0] && nowMs - (lastScanRef[1] as Long) < 3000) return@NativeScanOverlay
+                lastScanRef[0] = vin; lastScanRef[1] = nowMs
                 chainToken++
                 val myToken = chainToken
                 val myVin6 = vin.takeLast(6)
