@@ -37,6 +37,7 @@ const val JS_FILL_INTO = """
 function whFillInto(el, v){
   try{
     el.focus();
+    try{ el.value=''; el.dispatchEvent(new Event('input',{bubbles:true})); }catch(e){}
     try{ el.select(); }catch(e){}
     var ok=false;
     try{ ok=document.execCommand('insertText', false, v); }catch(e){}
