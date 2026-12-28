@@ -255,7 +255,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
           document.querySelectorAll('button,div,span,a').forEach(function(b){
             var t=(b.innerText||'').trim();
             if(['确认','选择','开始驳运'].indexOf(t)>=0) pre[t]=(pre[t]||0)+1;});
-          whFillInto(el, '$vin6');
+          if(el.value!=='$vin6') whFillInto(el, '$vin6');
           var clicked={}, waited=0, lastAct=0;
           var timer=setInterval(function(){
             waited+=200; var acted=false;
