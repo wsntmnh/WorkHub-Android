@@ -39,14 +39,14 @@ import java.util.Locale
 /** 网页里共用的填值：真实编辑（execCommand insertText）让 Vue/uni-app 表单模型更新，
  *  只改 value 保存会转圈（iOS 教训）；再派发组件事件兜底。 */
 const val JS_FILL_INTO = """
-function whFillInto(el, v){
+function whFillInto(el, v, noBlur){
   try{
     el.focus();
     var proto = el.tagName==='TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     var setter = Object.getOwnPropertyDescriptor(proto,'value');
     if(setter && setter.set) setter.set.call(el, v); else el.value=v;
     el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:v}));
-    el.blur();
+    if(!noBlur) el.blur();
   }catch(e){}
 }
 function whVisible(el){
@@ -128,6 +128,60 @@ function whExcludedTap(target, cy){
     if(lr.height>0 && Math.abs((lr.top+lr.bottom)/2 - cy) < 40) return true;
   }
   return false;
+}
+"""
+
+
+// 页面判定优先 hash 路由：标题栏读不到（截图标题=读不到），但
+// hash=#/pages/inwarehouse/offlinescan?title=%E4%B8%8B... 解码 title 即页名，
+// 路径段 offlinescan 等关键词推断其它页；正文/标题只作兜底。
+const val JS_ROUTE = """
+function whHashPath(){ return ((location.hash||'').split('?')[0]||'').toLowerCase(); }
+function whRouteTitle(){
+  var m=(location.hash||'').match(/[?&]title=([^&]+)/);
+  if(!m) return '';
+  try{ return decodeURIComponent(m[1]); }catch(e){ return m[1]; }
+}
+function whHashPage(){
+  var rt=whRouteTitle();
+  var known=['下线扫描','入库扫描','下线驳运','入库驳运','无计划移位（驳运）','无计划移位',
+             '入库检查','下线管理','入库管理','库内管理'];
+  for(var k=0;k<known.length;k++) if(rt===known[k]) return {page:known[k],how:'hash标题'};
+  var seg=whHashPath().split('/').filter(Boolean).pop()||'';
+  var full=whHashPath();
+  function has(){ for(var i=0;i<arguments.length;i++) if(seg.indexOf(arguments[i])>=0) return true; return false; }
+  var transfer=has('transfer','carry','dispatch','allocation','transport','boyun');
+  if(has('offlinescan','offline-scan')) return {page:'下线扫描',how:'hash'};
+  if(has('inboundscan','instockscan','warehousescan','inscan','in-scan')) return {page:'入库扫描',how:'hash'};
+  if(has('inboundcheck','instockcheck','warehousecheck','incheck')) return {page:'入库检查',how:'hash'};
+  if(has('noplan','unplanned')) return {page:'无计划移位（驳运）',how:'hash'};
+  if(transfer && has('offline')) return {page:'下线驳运',how:'hash'};
+  if(transfer && has('inbound','instock','inwarehouse','warehouse','stock')) return {page:'入库驳运',how:'hash'};
+  if(has('offline')) return {page:'下线管理',how:'hash'};
+  if(has('inbound','instock')) return {page:'入库管理',how:'hash'};
+  if(full.indexOf('inwarehouse')>=0 && seg && seg!=='index' && seg!=='list') return {page:'入库管理',how:'hash推断'};
+  if(has('warehouse','stock','inventory','library')) return {page:'库内管理',how:'hash'};
+  if(rt) return {page:rt,how:'hash标题'};
+  return {page:'',how:''};
+}
+function whArrived(name){
+  var hp=whHashPage();
+  if(hp.page===name) return true;
+  if(name==='无计划移位（驳运）' && hp.page==='无计划移位') return true;
+  return (typeof whTopTitleIs==='function') && whTopTitleIs(name);
+}
+// 结果列表签名：编号行/红字结果行（无入库计划、扫描成功、已存在等），
+// 确认后列表出现或变化即算确认结束，不等扫描成功文。
+function whResultSig(){
+  var t=(document.body&&document.body.innerText)||'';
+  var lines=t.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean);
+  var rel=[];
+  for(var n=0;n<lines.length;n++){
+    var L=lines[n];
+    if(/^\d+\s*[:：]/.test(L) || /无入库计划|扫描成功|已存在|未进行|不可入库|不可出库|入库成功|下线成功|驳运成功/.test(L))
+      rel.push(L);
+  }
+  return rel.join('||');
 }
 """
 
@@ -264,30 +318,32 @@ async function whWaitChild(child, timeoutMs){
 // viaParent 跳转主流程，结果写 window.__whGotoResult 供原生轮询
 async function whGotoViaParent(parent, child){
   window.__whGotoResult='running';
-  window.__whGotoLog=['开始 '+parent+'>'+child+' 标题='+(whTopTitleText?whTopTitleText():'?')];
+  window.__whGotoLog=['开始 '+parent+'>'+child+' 页='+(whHashPage().page||'?')+' hash='+whHashPath()];
   try{
     var deadline=Date.now()+9000, backs=0, visitedParent=false;
     while(Date.now()<deadline){
       if(!visitedParent){
-        if(whTopTitleIs(parent) && whFindText(child)){ visitedParent=true; window.__whGotoLog.push('已在'+parent); }
-        else if(whTopTitleIs(parent)){
+        if(whArrived(parent) && whFindText(child)){ visitedParent=true; window.__whGotoLog.push('已在'+parent+'(hash)'); }
+        else if(whArrived(parent)){
           var w=await whWaitChild(child,1500);
           if(!w){ window.__whGotoLog.push(parent+'里找不到'+child); window.__whGotoResult='child-notfound'; return; }
           visitedParent=true;
-        } else if(whFindText(parent) && !whFindVinInput() && !whTopTitleIs(child)){
+        } else if(whFindText(parent) && !whFindVinInput() && !whArrived(child)){
           var pEl=whFindText(parent), bP=whPageMark();
-          await whTapChain(pEl, function(){ return whTopTitleIs(parent)||whPageMark()!==bP; });
+          await whTapChain(pEl, function(){ return whArrived(parent)||whPageMark()!==bP; });
           await whSleep(150); continue;
         } else {
           if(backs>=3){ window.__whGotoLog.push('退3次没到'+parent); window.__whGotoResult='parent-notfound'; return; }
           backs++; window.__whGotoLog.push('退回第'+backs+'次');
-          await whGoBack(); window.__whGotoLog.push('退后标题='+(whTopTitleText?whTopTitleText():'?'));
+          await whGoBack(); window.__whGotoLog.push('退后页='+(whHashPage().page||'?')+' hash='+whHashPath());
           await whSleep(150); continue;
         }
       }
       var childEl=whFindText(child);
       if(childEl){
-        var ok=await whTapChain(childEl, function(){ return whTopTitleIs(child); });
+        var hashBefore=whHashPath();
+        var ok=await whTapChain(childEl, function(){ return whArrived(child) || whHashPath()!==hashBefore; });
+        if(ok) window.__whGotoLog.push('到达页='+(whHashPage().page||'?')+' hash='+whHashPath());
         // 路由记忆：到达后记住 hash 路由，下次可直达校验
         if(ok){ try{ localStorage.setItem('whRoute:'+child, location.href); }catch(e){} }
         window.__whGotoLog.push('点'+child+(ok?'到达':'没反应'));
@@ -321,10 +377,11 @@ function whTopTitleText(){
 }
 function whDiag(vin6){
   var title=whTopTitleText();
+  var hp=whHashPage();
   var known=['下线扫描','入库扫描','下线驳运','入库驳运','无计划移位（驳运）','无计划移位',
              '入库检查','下线管理','入库管理','库内管理','登录'];
-  var page='未判定', how='';
-  for(var k=0;k<known.length;k++){ if(whNorm(title)===whNorm(known[k])){ page=known[k]; how='标题'; break; } }
+  var page=hp.page||'未判定', how=hp.how||'';
+  if(page==='未判定') for(var k=0;k<known.length;k++){ if(whNorm(title)===whNorm(known[k])){ page=known[k]; how='标题'; break; } }
   if(page==='未判定'){
     var body=(document.body&&document.body.innerText)||'';
     for(var k2=0;k2<known.length;k2++){ if(body.indexOf(known[k2])>=0){ page=known[k2]; how='正文'; break; } }
@@ -350,7 +407,8 @@ function whDiag(vin6){
     for(var ch=0;ch<e2.children.length;ch++) if(((e2.children[ch].innerText||'').replace(/\s+/g,'')).indexOf('扫描成功')>=0) childHas=true;
     if(!childHas && !e2.getAttribute('data-wh-old')) hasNew=true;
   });
-  var succ='成功文='+(sig?'有':'无')+' 含VIN6='+((vin6&&sig.toUpperCase().indexOf(vin6)>=0)?'是':'否')
+  var resSig=whResultSig();
+  var succ='结果='+(resSig?resSig.split('||').length+'条':'无')+' 结果变='+((window.__whResultBase!==undefined&&resSig!==window.__whResultBase)?'是':'否')+' 成功文='+(sig?'有':'无')+' 含VIN6='+((vin6&&sig.toUpperCase().indexOf(vin6)>=0)?'是':'否')
     +' 签名变='+((window.__whSig!==undefined&&sig!==window.__whSig)?'是':'否')+' 新成功='+(hasNew?'是':'否');
   var gotoLog=(window.__whGotoLog||[]).slice(-3).join(' > ');
   return '标题='+(title||'读不到')+' 判定='+page+(how?'('+how+')':'')+' hash='+(location.hash||location.pathname)
@@ -475,13 +533,14 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
     fun eval(js: String) { webView.post { webView.evaluateJavascript(js, null) } }
     fun fillAndConfirm(vin6: String, token: Int = 0, stage: String = "scan") {
         // 对齐 iOS：填入前记录已有按钮，只点填入后新出现的 选择→开始驳运，无弹窗点新确认，每种一次
-        eval("""(function(){ $JS_FILL_INTO
+        eval("""(function(){ $JS_FILL_INTO $JS_ROUTE
           var stageKey='$token-$stage-$vin6';
           if(window.__whStage===stageKey) return; window.__whStage=stageKey;
           var el=whFindVinInput();
           window.__whFillState='$stage '+(el?'找到VIN框':'没找到VIN框');
           if(!el) return;
-          if(el.value!=='$vin6') whFillInto(el, '$vin6');
+          if('$stage'==='scan'){ window.__whResultBase=whResultSig(); window.__whHashBase=whHashPath(); }
+          if(el.value!=='$vin6') whFillInto(el, '$vin6', true);
           window.__whFillState='$stage 已填$vin6 值='+el.value;
           var clicked={}, waited=0, lastAct=0;
           var timer=setInterval(function(){
@@ -502,7 +561,12 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
               }); clicked[name]=true; window.__whFillState='$stage 已点'+name; return true; }
               return false;
             }
-            if(tryClick('选择')) acted=true;
+            var resChanged = ('$stage'==='scan' && window.__whResultBase!==undefined
+              && whResultSig()!==window.__whResultBase
+              && whResultSig().toUpperCase().indexOf('$vin6')>=0);
+            if(resChanged){ clicked['选择']=true; window.__whFillState='$stage 结果已出不点选择(防二次)'; clearInterval(timer); return; }
+            if('$stage'==='scan' && waited<900 && !clicked['选择']){ /* 等输入自动查询 */ }
+            else if(tryClick('选择')) acted=true;
             else if(clicked['选择'] && document.body.innerText.indexOf('结束驳运')<0 && tryClick('开始驳运')) acted=true;
             else if(!clicked['选择'] && tryClick('确认')) acted=true;
             if(acted) lastAct=waited;
@@ -515,7 +579,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
         // 原生只轮询结果；到达才回调填值，失败 toast 不再假装成功。
         scope.launch {
             addDiag("跳转 $parent>$child")
-            eval("(function(){ $JS_FILL_INTO $JS_GOTO $JS_DIAG whGotoViaParent('$parent','$child'); })();")
+            eval("(function(){ $JS_FILL_INTO $JS_ROUTE $JS_GOTO $JS_DIAG whGotoViaParent('$parent','$child'); })();")
             var result = ""
             repeat(60) {
                 if (token >= 0 && token != chainToken) return@launch
@@ -559,7 +623,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
     LaunchedEffect(active, diagOn) {
         while (active && diagOn) {
             webView.evaluateJavascript(
-                "(function(){ $JS_FILL_INTO $JS_GOTO $JS_DIAG return whDiag('$lastVin6'); })();"
+                "(function(){ $JS_FILL_INTO $JS_ROUTE $JS_GOTO $JS_DIAG return whDiag('$lastVin6'); })();"
             ) { r ->
                 try {
                     if (r != null && r != "null") diagText = JSONArray("[$r]").getString(0)
@@ -598,7 +662,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                 lastVin6 = myVin6
                 saveWarehouseRecord(context, "上汽仓储", vin)
                 // 当前在入库扫描/下线扫描页则成功后进对应驳运（轮询成功提示含后6位）
-                eval("""(function(){ var t=document.body.innerText||'';
+                eval("""(function(){ $JS_FILL_INTO $JS_ROUTE var t=document.body.innerText||'';
                   var lines=t.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean);
                   var rel=[]; for(var n=0;n<lines.length;n++) if(lines[n].indexOf('扫描成功')>=0) rel.push(lines.slice(n,n+8).join('|'));
                   window.__whSig=rel.join('||');
@@ -608,9 +672,11 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                     var childHas=false;
                     for(var ch=0;ch<el.children.length;ch++) if(((el.children[ch].innerText||'').replace(/\s+/g,'')).indexOf('扫描成功')>=0) childHas=true;
                     if(!childHas) el.setAttribute('data-wh-old','1');});
-                  WhBridge.event(t.indexOf('下线扫描')>=0?'offline':(t.indexOf('入库扫描')>=0?'inbound':'other'));
+                  var hp=whHashPage().page;
+                  WhBridge.event(hp==='下线扫描'?'offline':(hp==='入库扫描'?'inbound':
+                    (t.indexOf('下线扫描')>=0?'offline':(t.indexOf('入库扫描')>=0?'inbound':'other'))));
                 })();""")
-                addDiag("识别成功 $myVin6 开始填入+等成功")
+                addDiag("识别成功 $myVin6 填入+等结果列表")
                 Toast.makeText(context, "识别成功 "+myVin6, Toast.LENGTH_SHORT).show()
                 fillAndConfirm(myVin6, myToken, "scan")
                 scope.launch {
@@ -624,22 +690,12 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                             // 成功三路（对齐 iOS）：签名变化含本次VIN6 / 出现未标记新成功元素 /
                             // 同签名含VIN6且已等≥4秒（同车重扫页面不重渲染兜底）
                             webView.evaluateJavascript(
-                                "(function(){ var t=document.body.innerText||''; var lines=t.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean); var rel=[]; for(var n=0;n<lines.length;n++) if(lines[n].indexOf('扫描成功')>=0) rel.push(lines.slice(n,n+8).join('|')); var sig=rel.join('||'); var hasVin=sig.toUpperCase().indexOf('$myVin6')>=0; var hasNew=false; document.querySelectorAll('div,span,p,li,td,section').forEach(function(el){ var et=(el.innerText||'').replace(/\\s+/g,''); if(et.indexOf('扫描成功')<0||et.length>240) return; var childHas=false; for(var ch=0;ch<el.children.length;ch++) if(((el.children[ch].innerText||'').replace(/\\s+/g,'')).indexOf('扫描成功')>=0) childHas=true; if(!childHas && !el.getAttribute('data-wh-old')) hasNew=true; }); return !!sig && hasVin && (sig!==window.__whSig || hasNew); })();"
+                                "(function(){ $JS_FILL_INTO $JS_ROUTE var res=whResultSig(); var resChanged=window.__whResultBase!==undefined && res!==window.__whResultBase && res.toUpperCase().indexOf('$myVin6')>=0; var t=document.body.innerText||''; var succ=t.indexOf('扫描成功')>=0 && t.toUpperCase().indexOf('$myVin6')>=0; return resChanged || succ; })();"
                             ) { r -> success = r == "true" }
                             delay(200)
-                            if (!success) {
-                                // 同签名兜底：等满约4秒后成功信息仍含本次VIN6
-                                var sameSig = false
-                                webView.evaluateJavascript(
-                                    "(function(){ var t=document.body.innerText||''; return t.indexOf('扫描成功')>=0 && t.toUpperCase().indexOf('$myVin6')>=0; })();"
-                                ) { r -> sameSig = r == "true" }
-                                delay(60)
-                                // repeat 计数不可见，用时间戳：首次轮询记时
-                                if (sameSig && System.currentTimeMillis() - pollStart > 4000) { success = true; addDiag("成功判定=同签名兜底(等满4秒含VIN6)") }
-                            }
                             if (success && pendingChainRef[0] != null && myToken == chainToken) {
                                 done = true
-                                addDiag("成功判定通过 准备退管理进驳运")
+                                addDiag("结果列表变化/成功 退管理进驳运")
                                 val parent = if (pendingChainRef[0] == "下线驳运") "下线管理" else "入库管理"
                                 val child = pendingChainRef[0]!!
                                 pendingChainRef[0] = null
@@ -647,7 +703,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                             }
                         }
                     }
-                    if (!done) addDiag("12秒没判定到成功 不跳转(看检测条成功依据)")
+                    if (!done) addDiag("12秒结果没变化 不跳转(看检测条结果)")
                     // 无成功不强制跳转（对齐iOS）
                 }
             }
