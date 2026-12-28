@@ -255,8 +255,8 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
               if(clicked[name]) return false;
               var cands=[];
               document.querySelectorAll('button,div,span,a').forEach(function(b){
-                if((b.innerText||'').trim()===name) cands.push(b);});
-              if(cands.length>(pre[name]||0)){ var cb=cands[cands.length-1];
+                if((b.innerText||'').trim()===name){ var r=b.getBoundingClientRect(); if(r.width>0&&r.height>0) cands.push(b); }});
+              if(cands.length>0){ var cb=cands[cands.length-1];
               var chain=[cb]; var cur=cb;
               for(var lv=0;lv<4&&cur.parentElement;lv++){cur=cur.parentElement;chain.push(cur);}
               chain.forEach(function(el){
@@ -341,7 +341,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                 scope.launch {
                     // 轮询成功提示最多 12 秒，成功后退管理再进驳运自动填
                     var done = false
-                    repeat(4) {
+                    repeat(20) {
                         if (!done) {
                             delay(500)
                             var success = false
