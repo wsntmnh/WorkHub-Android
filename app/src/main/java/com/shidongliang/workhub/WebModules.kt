@@ -268,7 +268,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
               document.querySelectorAll('button,div,span,a').forEach(function(b){
                 if((b.innerText||'').trim()===name){ var r=b.getBoundingClientRect(); if(r.width>0&&r.height>0) cands.push(b); }});
               if(cands.length>0){ var cb=cands[cands.length-1];
-              var chain=[cb]; var cur=cb;
+              var chain=[cb]; var cur=cb; if(false)
               for(var lv=0;lv<4&&cur.parentElement;lv++){cur=cur.parentElement;chain.push(cur);}
               chain.forEach(function(el){
                 var r=el.getBoundingClientRect(); var x=r.left+r.width/2, y=r.top+r.height/2;
@@ -353,28 +353,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                     // 轮询成功提示最多 12 秒，成功后退管理再进驳运自动填
                     var done = false
                     repeat(20) {
-                        if (!done) {
-                            delay(500)
-                            var success = false
-                            webView.evaluateJavascript(
-                                "(function(){ var t=document.body.innerText||''; var lines=t.split(/\\r?\\n/).map(function(x){return x.trim();}).filter(Boolean); var rel=[]; for(var n=0;n<lines.length;n++) if(lines[n].indexOf('扫描成功')>=0) rel.push(lines.slice(n,n+8).join('|')); var sig=rel.join('||'); if(sig && sig!==window.__whSig) return true; if(sig.toUpperCase().indexOf('$lastVin6')>=0 && sig!==window.__whSig) return true; var f=false; document.querySelectorAll('div,span,p,li,td,section').forEach(function(el){ var et=(el.innerText||'').replace(/\\s+/g,''); if(et.indexOf('扫描成功')<0||et.length>240) return; var childHas=false; for(var ch=0;ch<el.children.length;ch++) if(((el.children[ch].innerText||'').replace(/\\s+/g,'')).indexOf('扫描成功')>=0) childHas=true; if(!childHas && !el.getAttribute('data-wh-old')) f=true; }); return f; })();"
-                            ) { r -> success = r == "true" }
-                            delay(200)
-                            if (success && pendingChain != null) {
-                                done = true
-                                val parent = if (pendingChain == "下线驳运") "下线管理" else "入库管理"
-                                val child = pendingChain!!
-                                pendingChain = null
-                                gotoShortcut(parent, child) { fillAndConfirm(lastVin6) }
-                            }
-                        }
-                    }
-                    if (!done) {
-                        val child = pendingChain ?: "下线驳运"
-                        val parent = if (child == "下线驳运") "下线管理" else "入库管理"
-                        pendingChain = null
-                        gotoShortcut(parent, child) { fillAndConfirm(lastVin6) }
-                    }
+                        // 无成功不强制跳转（对齐iOS）
                 }
             }
         }
