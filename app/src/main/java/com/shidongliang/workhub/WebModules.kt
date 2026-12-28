@@ -538,16 +538,26 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
           window.__whStages=window.__whStages||{};
           if(window.__whStages[stageKey]) return; window.__whStages[stageKey]=true;
           window.__whStage=stageKey;
-          var el=whFindVinInput();
-          window.__whFillState='$stage '+(el?'找到VIN框':'没找到VIN框');
-          if(!el) return;
           if('$stage'==='scan'){ window.__whResultBase=whResultSig(); window.__whHashBase=whHashPath(); }
-          if(el.value!=='$vin6') whFillInto(el, '$vin6', true);
-          window.__whFillState='$stage 已填$vin6 值='+el.value;
+          var fillTries=0, filledOk=false;
+          function doFill(){
+            var el=whFindVinInput();
+            window.__whFillState='$stage '+(el?'找到VIN框':'等VIN框')+' 第'+(fillTries+1)+'次';
+            if(!el) return false;
+            if(el.value!=='$vin6') whFillInto(el, '$vin6', true);
+            window.__whFillState='$stage 已填$vin6 值='+el.value;
+            return el.value==='$vin6';
+          }
+          filledOk=doFill();
           var clicked={}, waited=0, lastAct=0;
           var timer=setInterval(function(){
             if(window.__whStage!==stageKey){ clearInterval(timer); return; }
             waited+=200; var acted=false;
+            if(!filledOk || (whFindVinInput() && whFindVinInput().value!=='' && whFindVinInput().value!=='$vin6' && !clicked['选择'])){
+              if(fillTries<2 && waited%600<200){ fillTries++; filledOk=doFill(); }
+              if(!filledOk && waited<5000) return;
+            }
+            if('$stage'==='transfer' && !filledOk) return;
             function tryClick(name){
               if(clicked[name]) return false;
               var cands=[];
@@ -569,10 +579,11 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
             if(resChanged){ clicked['选择']=true; window.__whFillState='$stage 结果已出不点选择(防二次)'; clearInterval(timer); return; }
             if('$stage'==='scan' && waited<1800 && !clicked['选择']){ /* 等输入自动查询,结果先出就不点选择 */ }
             else if(tryClick('选择')) acted=true;
-            else if(clicked['选择'] && document.body.innerText.indexOf('结束驳运')<0 && tryClick('开始驳运')) acted=true;
+            else if(clicked['选择'] && '$stage'==='transfer' && document.body.innerText.indexOf('结束驳运')<0 && (document.body.innerText.indexOf('目标库位')>=0 || document.body.innerText.indexOf('开始驳运')>=0) && waited-lastAct>800 && tryClick('开始驳运')) acted=true;
+            else if(clicked['选择'] && '$stage'!=='transfer' && document.body.innerText.indexOf('结束驳运')<0 && tryClick('开始驳运')) acted=true;
             else if(!clicked['选择'] && tryClick('确认')) acted=true;
             if(acted) lastAct=waited;
-            if(clicked['开始驳运'] || waited>10000 || (waited-lastAct>3500 && (clicked['确认']||clicked['选择'])) || (!clicked['确认']&&!clicked['选择']&&waited>3000)) clearInterval(timer);
+            if(clicked['开始驳运'] || waited>15000 || (waited-lastAct>3500 && (clicked['确认']||clicked['选择'])) || (!clicked['确认']&&!clicked['选择']&&waited>3000)) clearInterval(timer);
           },200);
         })();""")
     }
