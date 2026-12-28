@@ -353,8 +353,23 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                     // 轮询成功提示最多 12 秒，成功后退管理再进驳运自动填
                     var done = false
                     repeat(20) {
-                        // 无成功不强制跳转（对齐iOS）
-                }
+                        if (!done) {
+                            delay(500)
+                            var success = false
+                            webView.evaluateJavascript(
+                                "(function(){ var t=document.body.innerText||''; return t.indexOf('扫描成功')>=0 && t.toUpperCase().indexOf('$lastVin6')>=0; })();"
+                            ) { r -> success = r == "true" }
+                            delay(200)
+                            if (success && pendingChain != null) {
+                                done = true
+                                val parent = if (pendingChain == "下线驳运") "下线管理" else "入库管理"
+                                val child = pendingChain!!
+                                pendingChain = null
+                                gotoShortcut(parent, child) { fillAndConfirm(lastVin6) }
+                            }
+                        }
+                    }
+                    // 无成功不强制跳转（对齐iOS）
             }
         }
     }
