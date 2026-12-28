@@ -242,13 +242,16 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
     var showShortcuts by remember { mutableStateOf(false) }
     var pendingChain by remember { mutableStateOf<String?>(null) } // 入库驳运/下线驳运
     var lastVin6 by remember { mutableStateOf("") }
+    var chainToken by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
     val webView = remember { makeWebView(context) }
 
     fun eval(js: String) { webView.post { webView.evaluateJavascript(js, null) } }
-    fun fillAndConfirm(vin6: String) {
+    fun fillAndConfirm(vin6: String, token: Int = 0, stage: String = "scan") {
         // 对齐 iOS：填入前记录已有按钮，只点填入后新出现的 选择→开始驳运，无弹窗点新确认，每种一次
         eval("""(function(){ $JS_FILL_INTO
+          var stageKey='$token-$stage-$vin6';
+          if(window.__whStage===stageKey) return; window.__whStage=stageKey;
           var el=whFindVinInput();
           if(!el) return;
           var pre={};
@@ -284,10 +287,11 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
           },200);
         })();""")
     }
-    fun gotoShortcut(parent: String, child: String, after: (() -> Unit)? = null) {
+    fun gotoShortcut(parent: String, child: String, token: Int = -1, after: (() -> Unit)? = null) {
         scope.launch {
             eval("(function(){ $JS_FILL_INTO whClickText(['$parent']); })();")
             repeat(12) {
+                if (token >= 0 && token != chainToken) return@launch
                 delay(600)
                 var done = false
                 webView.evaluateJavascript(
@@ -330,7 +334,10 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
         if (scanning) {
             NativeScanOverlay(onCancel = { scanning = false }) { vin ->
                 scanning = false
-                lastVin6 = vin.takeLast(6)
+                chainToken++
+                val myToken = chainToken
+                val myVin6 = vin.takeLast(6)
+                lastVin6 = myVin6
                 saveWarehouseRecord(context, "上汽仓储", vin)
                 // 当前在入库扫描/下线扫描页则成功后进对应驳运（轮询成功提示含后6位）
                 eval("""(function(){ var t=document.body.innerText||'';
@@ -345,7 +352,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                     if(!childHas) el.setAttribute('data-wh-old','1');});
                   WhBridge.event(t.indexOf('下线扫描')>=0?'offline':(t.indexOf('入库扫描')>=0?'inbound':'other'));
                 })();""")
-                fillAndConfirm(lastVin6)
+                fillAndConfirm(myVin6, myToken, "scan")
                 scope.launch {
                     // 轮询成功提示最多 12 秒，成功后退管理再进驳运自动填
                     var done = false
@@ -354,15 +361,15 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                             delay(500)
                             var success = false
                             webView.evaluateJavascript(
-                                "(function(){ var t=document.body.innerText||''; return t.indexOf('扫描成功')>=0 && t.toUpperCase().indexOf('$lastVin6')>=0; })();"
+                                "(function(){ var t=document.body.innerText||''; var lines=t.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean); var rel=[]; for(var n=0;n<lines.length;n++) if(lines[n].indexOf('扫描成功')>=0) rel.push(lines.slice(n,n+8).join('|')); var sig=rel.join('||'); return sig && sig!==window.__whSig && sig.toUpperCase().indexOf('$myVin6')>=0; })();"
                             ) { r -> success = r == "true" }
                             delay(200)
-                            if (success && pendingChain != null) {
+                            if (success && pendingChain != null && myToken == chainToken) {
                                 done = true
                                 val parent = if (pendingChain == "下线驳运") "下线管理" else "入库管理"
                                 val child = pendingChain!!
                                 pendingChain = null
-                                gotoShortcut(parent, child) { fillAndConfirm(lastVin6) }
+                                gotoShortcut(parent, child, myToken) { if (myToken == chainToken) fillAndConfirm(myVin6, myToken, "transfer") }
                             }
                         }
                     }
