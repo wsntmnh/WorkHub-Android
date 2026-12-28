@@ -254,10 +254,6 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
           if(window.__whStage===stageKey) return; window.__whStage=stageKey;
           var el=whFindVinInput();
           if(!el) return;
-          var pre={};
-          document.querySelectorAll('button,div,span,a').forEach(function(b){
-            var t=(b.innerText||'').trim();
-            if(['确认','选择','开始驳运'].indexOf(t)>=0) pre[t]=(pre[t]||0)+1;});
           if(el.value!=='$vin6') whFillInto(el, '$vin6');
           var clicked={}, waited=0, lastAct=0;
           var timer=setInterval(function(){
@@ -268,8 +264,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
               document.querySelectorAll('button,div,span,a').forEach(function(b){
                 if((b.innerText||'').trim()===name){ var r=b.getBoundingClientRect(); if(r.width>0&&r.height>0) cands.push(b); }});
               if(cands.length>0){ var cb=cands[cands.length-1];
-              var chain=[cb]; var cur=cb; if(false)
-              for(var lv=0;lv<4&&cur.parentElement;lv++){cur=cur.parentElement;chain.push(cur);}
+              var chain=[cb];
               chain.forEach(function(el){
                 var r=el.getBoundingClientRect(); var x=r.left+r.width/2, y=r.top+r.height/2;
                 ['pointerdown','mousedown','touchstart','pointerup','mouseup','touchend','click'].forEach(function(type){
