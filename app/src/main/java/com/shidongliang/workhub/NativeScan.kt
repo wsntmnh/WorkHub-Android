@@ -114,7 +114,7 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
             }, modifier = Modifier.fillMaxSize())
             // 取景框
             Canvas(Modifier.fillMaxSize()) {
-                val w = size.width * 0.86f; val h = w * 0.34f
+                val w = size.width * 0.94f; val h = w * 0.52f
                 val left = (size.width - w) / 2; val top = (size.height - h) / 2
                 drawRoundRect(Color.White, Offset(left, top), Size(w, h),
                     CornerRadius(18f, 18f), style = Stroke(3f))
