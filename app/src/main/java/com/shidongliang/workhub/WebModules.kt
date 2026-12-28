@@ -38,23 +38,10 @@ const val JS_FILL_INTO = """
 function whFillInto(el, v){
   try{
     el.focus();
-    try{ el.value=''; el.dispatchEvent(new Event('input',{bubbles:true})); }catch(e){}
-    try{ el.select(); }catch(e){}
-    var ok=false;
-    try{ ok=document.execCommand('insertText', false, v); }catch(e){}
-    if(!ok || el.value!==v){
-      var proto = el.tagName==='TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      var setter = Object.getOwnPropertyDescriptor(proto,'value');
-      if(setter && setter.set) setter.set.call(el, v); else el.value=v;
-    }
-    ['input'].forEach(function(t){
-      el.dispatchEvent(new Event(t,{bubbles:true}));
-      var node=el;
-      for(var i=0;i<4 && node;i++){
-        try{ node.dispatchEvent(new CustomEvent(t,{bubbles:true,detail:{value:v}})); }catch(e){}
-        node=node.parentElement;
-      }
-    });
+    var proto = el.tagName==='TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    var setter = Object.getOwnPropertyDescriptor(proto,'value');
+    if(setter && setter.set) setter.set.call(el, v); else el.value=v;
+    el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:v}));
     el.blur();
   }catch(e){}
 }
