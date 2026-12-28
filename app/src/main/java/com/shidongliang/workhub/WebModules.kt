@@ -55,8 +55,6 @@ function whFillInto(el, v){
         node=node.parentElement;
       }
     });
-    el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
-    el.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',bubbles:true}));
     el.blur();
   }catch(e){}
 }
