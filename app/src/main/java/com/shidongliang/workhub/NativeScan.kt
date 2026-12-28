@@ -34,6 +34,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
+import com.google.mlkit.vision.barcode.common.Barcode
+import androidx.camera.core.FocusMeteringAction
+import java.util.concurrent.TimeUnit
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -55,11 +59,37 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
     var hint by remember { mutableStateOf("对准车架号条码或钢印") }
     val done = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     val cameraRef = remember { arrayOfNulls<androidx.camera.core.Camera>(1) }
+    val previewRef = remember { arrayOfNulls<PreviewView>(1) }
+    fun focusAt(fx: Float, fy: Float) {
+        val pv = previewRef[0] ?: return
+        val cam = cameraRef[0] ?: return
+        try {
+            val point = pv.meteringPointFactory.createPoint(fx, fy)
+            val action = FocusMeteringAction.Builder(point,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                .setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+            cam.cameraControl.startFocusAndMetering(action)
+        } catch (e: Exception) { }
+    }
+    // 中心点持续自动对焦：每 2 秒重新对焦中心，防糊焦识别慢
+    LaunchedEffect(hasPermission) {
+        while (hasPermission && !done.get()) {
+            val pv = previewRef[0]
+            if (pv != null && pv.width > 0) focusAt(pv.width / 2f, pv.height / 2f)
+            kotlinx.coroutines.delay(2000)
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(Color.Black).zIndex(10f)) {
         if (hasPermission) {
             AndroidView(factory = { ctx ->
                 val previewView = PreviewView(ctx).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE; setBackgroundColor(android.graphics.Color.BLACK) }
+                previewRef[0] = previewView
+                // 点击对焦
+                previewView.setOnTouchListener { _, ev ->
+                    if (ev.action == android.view.MotionEvent.ACTION_UP) focusAt(ev.x, ev.y)
+                    true
+                }
                 val providerFuture = ProcessCameraProvider.getInstance(ctx)
                 providerFuture.addListener({
                     val provider = providerFuture.get()
@@ -68,10 +98,15 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                     val analysis = ImageAnalysis.Builder().setResolutionSelector(ResolutionSelector.Builder().setResolutionStrategy(ResolutionStrategy(CamSize(1280,720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build())
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
-                    val barcodeScanner = BarcodeScanning.getClient()
+                    val barcodeScanner = BarcodeScanning.getClient(
+                        BarcodeScannerOptions.Builder().setBarcodeFormats(
+                            Barcode.FORMAT_QR_CODE, Barcode.FORMAT_CODE_128,
+                            Barcode.FORMAT_CODE_39, Barcode.FORMAT_DATA_MATRIX,
+                            Barcode.FORMAT_PDF417, Barcode.FORMAT_AZTEC).build())
                     val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
                     var lastOcr: String? = null
                     var lastOcrAt = 0L
+                    var lastOcrRunAt = 0L
                     analysis.setAnalyzer(Executors.newSingleThreadExecutor()) { proxy ->
                         val media = proxy.image
                         if (media == null || done.get()) { proxy.close(); return@setAnalyzer }
@@ -85,7 +120,10 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                                         onResult(vin); return@addOnSuccessListener
                                     }
                                 }
-                                // 条码没有再 OCR 钢印
+                                // 条码没有再 OCR 钢印（节流 250ms，条码每帧优先加速）
+                                val nowMs2 = System.currentTimeMillis()
+                                if (nowMs2 - lastOcrRunAt < 250) { proxy.close(); return@addOnSuccessListener }
+                                lastOcrRunAt = nowMs2
                                 ocr.process(image)
                                     .addOnSuccessListener { text ->
                                         val match = bestVinInText(text)
@@ -108,6 +146,7 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                         provider.unbindAll()
                         cameraRef[0] = provider.bindToLifecycle(
                             lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                        previewView.post { focusAt(previewView.width / 2f, previewView.height / 2f) }
                     } catch (e: Exception) { hint = "相机打开失败：${e.message}" }
                 }, ContextCompat.getMainExecutor(ctx))
                 previewView
