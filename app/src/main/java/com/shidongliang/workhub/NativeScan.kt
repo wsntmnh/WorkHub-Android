@@ -43,7 +43,7 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.concurrent.Executors
 
-/** 原生扫码层（上汽/鸿讯共用）：条码优先立即接受；钢印 OCR 需两帧一致 + 校验位通过。 */
+/** 原生扫码层（上汽/鸿讯共用）：先二维码，再条码，最后 OCR 钢印（两帧一致 + 校验位）。 */
 @Composable
 fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
     val context = LocalContext.current
@@ -91,10 +91,13 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                     val analysis = ImageAnalysis.Builder().setResolutionSelector(ResolutionSelector.Builder().setResolutionStrategy(ResolutionStrategy(CamSize(1280,720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build())
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
+                    // 顺序：1 二维码（QR/DataMatrix） 2 条码（Code128/Code39） 3 OCR
+                    val qrScanner = BarcodeScanning.getClient(
+                        BarcodeScannerOptions.Builder().setBarcodeFormats(
+                            Barcode.FORMAT_QR_CODE, Barcode.FORMAT_DATA_MATRIX).build())
                     val barcodeScanner = BarcodeScanning.getClient(
                         BarcodeScannerOptions.Builder().setBarcodeFormats(
-                            Barcode.FORMAT_QR_CODE, Barcode.FORMAT_CODE_128,
-                            Barcode.FORMAT_DATA_MATRIX).build())
+                            Barcode.FORMAT_CODE_128, Barcode.FORMAT_CODE_39).build())
                     val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
                     var lastOcr: String? = null
                     var lastOcrAt = 0L
@@ -103,36 +106,51 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                         val media = proxy.image
                         if (media == null || done.get()) { proxy.close(); return@setAnalyzer }
                         val image = InputImage.fromMediaImage(media, proxy.imageInfo.rotationDegrees)
-                        barcodeScanner.process(image)
-                            .addOnSuccessListener { codes ->
-                                for (code in codes) {
-                                    val vin = code.rawValue?.let { Vin.vinInText(it) }
-                                    if (vin != null && Vin.incompleteReason(vin) == null &&
-                                        done.compareAndSet(false, true)) {
-                                        onResult(vin); return@addOnSuccessListener
-                                    }
+                        fun accept(codes: List<Barcode>): Boolean {
+                            for (code in codes) {
+                                val vin = code.rawValue?.let { Vin.vinInText(it) }
+                                if (vin != null && Vin.incompleteReason(vin) == null &&
+                                    done.compareAndSet(false, true)) {
+                                    onResult(vin); return true
                                 }
-                                // 条码没有再 OCR 钢印（节流 250ms，条码每帧优先加速）
-                                val nowMs2 = System.currentTimeMillis()
-                                if (nowMs2 - lastOcrRunAt < 400) { proxy.close(); return@addOnSuccessListener }
-                                lastOcrRunAt = nowMs2
-                                ocr.process(image)
-                                    .addOnSuccessListener { text ->
-                                        val match = bestVinInText(text)
-                                        if (match != null && match.score >= 15 &&
-                                            Vin.incompleteReason(match.vin) == null) {
-                                            val now = System.currentTimeMillis()
-                                            if (lastOcr == match.vin && now - lastOcrAt < 3000) {
-                                                if (done.compareAndSet(false, true)) onResult(match.vin)
-                                            } else {
-                                                lastOcr = match.vin; lastOcrAt = now
-                                                hint = "识别到 ${match.vin}，保持不动确认"
-                                            }
+                            }
+                            return false
+                        }
+                        fun runOcr() {
+                            // 3 OCR 钢印（节流 400ms）
+                            val nowMs2 = System.currentTimeMillis()
+                            if (nowMs2 - lastOcrRunAt < 400) { proxy.close(); return }
+                            lastOcrRunAt = nowMs2
+                            ocr.process(image)
+                                .addOnSuccessListener { text ->
+                                    val match = bestVinInText(text)
+                                    if (match != null && match.score >= 15 &&
+                                        Vin.incompleteReason(match.vin) == null) {
+                                        val now = System.currentTimeMillis()
+                                        if (lastOcr == match.vin && now - lastOcrAt < 3000) {
+                                            if (done.compareAndSet(false, true)) onResult(match.vin)
+                                        } else {
+                                            lastOcr = match.vin; lastOcrAt = now
+                                            hint = "识别到 ${match.vin}，保持不动确认"
                                         }
                                     }
-                                    .addOnCompleteListener { proxy.close() }
+                                }
+                                .addOnCompleteListener { proxy.close() }
+                        }
+                        fun runBarcode() {
+                            // 2 条码
+                            barcodeScanner.process(image)
+                                .addOnSuccessListener { codes ->
+                                    if (accept(codes)) proxy.close() else runOcr()
+                                }
+                                .addOnFailureListener { runOcr() }
+                        }
+                        // 1 二维码
+                        qrScanner.process(image)
+                            .addOnSuccessListener { codes ->
+                                if (accept(codes)) proxy.close() else runBarcode()
                             }
-                            .addOnFailureListener { proxy.close() }
+                            .addOnFailureListener { runBarcode() }
                     }
                     try {
                         provider.unbindAll()
