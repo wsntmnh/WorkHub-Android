@@ -7,7 +7,6 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
-import android.view.View
 import android.webkit.WebView
 import android.widget.Toast
 import android.webkit.WebViewClient
@@ -508,39 +507,32 @@ class WhBridge(
     @JavascriptInterface fun event(name: String) { onEvent(name) }
 }
 
-/** 快捷条切换转场时冻结全部网页层（1.5.6 流畅优化，1.5.8 多任务卡片叠放转场沿用）：
- *  卡顿根因之一是转场动画每帧变换全屏 WebView，而页面 JS 定时器/动画
- *  持续 invalidate，网页层被迫逐帧重绘，无法只变换缓存纹理。
- *  freeze：WebView 切硬件层（内容预合成一张纹理缓存）+ onPause +
- *  pauseTimers（停 JS 定时器/页面动画，不再产生重绘）；
- *  转场期间动画只对缓存纹理做 translation/scale/alpha 变换（transform-only，纹理由 Hub 预合成两帧）。
- *  unfreeze：恢复图层类型、onResume、resumeTimers，页面状态/登录态不变，
- *  JS 定时器只是暂停约 0.52 秒后继续。弱引用登记，模块销毁自动失效。 */
+/** 快捷条切换转场时冻结网页定时器（1.5.10 重写，解决切换卡顿一下）：
+ *  旧版 freeze 对全部 WebView 切 LAYER_TYPE_HARDWARE + onPause，unfreeze
+ *  再切回 LAYER_TYPE_NONE + onResume：切图层类型会让每个网页层失效、
+ *  整屏重新栅格，起止各一次全屏重栅格正落在点击帧与落定帧；且 freeze
+ *  在预热绘制之前执行，被 onPause 的目标网页不产生新栅格，预热白等。
+ *  现只用 pauseTimers/resumeTimers（全局停/恢复全部 WebView 的布局、
+ *  解析与 JS 定时器，转场中页面不再 invalidate 重绘），不触碰图层
+ *  类型、不 onPause/onResume，预热好的纹理直接被动画变换，落定也不
+ *  重新栅格。Hub 在预热绘制完成后才 freeze、落定一帧后才 unfreeze。
+ *  幂等：重复 freeze/unfreeze 是空操作，定时器不叠加暂停/恢复，
+ *  回主页等路径无条件调 unfreeze 也不会无谓触碰网页。页面状态/登录
+ *  态不变，JS 定时器只是暂停约 0.52 秒后继续。弱引用登记。 */
 object WebFreeze {
     private val views: MutableSet<WebView> =
         java.util.Collections.newSetFromMap(java.util.WeakHashMap<WebView, Boolean>())
+    private var frozen = false
     fun register(wv: WebView) { views.add(wv) }
     fun freeze() {
-        var first: WebView? = null
-        for (wv in views.toList()) {
-            try {
-                wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                wv.onPause()
-                if (first == null) first = wv
-            } catch (e: Exception) { }
-        }
-        try { first?.pauseTimers() } catch (e: Exception) { }
+        if (frozen) return
+        frozen = true
+        try { views.firstOrNull()?.pauseTimers() } catch (e: Exception) { }
     }
     fun unfreeze() {
-        var first: WebView? = null
-        for (wv in views.toList()) {
-            try {
-                wv.onResume()
-                wv.setLayerType(View.LAYER_TYPE_NONE, null)
-                if (first == null) first = wv
-            } catch (e: Exception) { }
-        }
-        try { first?.resumeTimers() } catch (e: Exception) { }
+        if (!frozen) return
+        frozen = false
+        try { views.firstOrNull()?.resumeTimers() } catch (e: Exception) { }
     }
 }
 
@@ -589,6 +581,10 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
     var chainToken by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
     val webView = remember { makeWebView(context) }
+    // 桥接/页面回调只建一次，闭包里读 diagEnabled 会拿到首次组合的旧值；
+    // 用 updatedState 读当前值。检测关闭时不再写 diagText 状态（1.5.10：
+    // 旧版每次点框判定都写状态触发整模块重组，哪怕检测条根本没显示）。
+    val diagEnabledState = rememberUpdatedState(diagEnabled)
 
     fun eval(js: String) { webView.post { webView.evaluateJavascript(js, null) } }
     fun fillAndConfirm(fullVin: String, token: Int = 0, stage: String = "scan") {
@@ -736,10 +732,12 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
 
     LaunchedEffect(Unit) {
         webView.addJavascriptInterface(WhBridge(context, "vwms",
-            onScan = { scanning = true; diagText = "上汽检测：已收到扫码请求，打开扫码页" },
+            onScan = { scanning = true
+                if (diagEnabledState.value) diagText = "上汽检测：已收到扫码请求，打开扫码页" },
             onEvent = { name ->
                 when {
-                    name.startsWith("diag:") -> diagText = "上汽检测：" + name.removePrefix("diag:")
+                    name.startsWith("diag:") ->
+                        if (diagEnabledState.value) diagText = "上汽检测：" + name.removePrefix("diag:")
                     name == "vinmismatch" -> {
                         vinBlockedRef[0] = name; pendingChainRef[0] = null
                         Toast.makeText(context, "车架号不一致，未自动确认，请核对", Toast.LENGTH_LONG).show()
@@ -756,7 +754,7 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
             override fun onPageFinished(view: WebView, url: String) {
                 CookieManager.getInstance().flush()
                 val cred = CredentialVault.load(context, "vwms")
-                view.evaluateJavascript(JS_FILL_INTO + "window.__whDiagEnabled=$diagEnabled;" + jsLogin("vwms", cred) + VWMS_TAP_JS, null)
+                view.evaluateJavascript(JS_FILL_INTO + "window.__whDiagEnabled=${diagEnabledState.value};" + jsLogin("vwms", cred) + VWMS_TAP_JS, null)
             }
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
                 val scheme = req.url.scheme ?: ""
@@ -891,19 +889,22 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
     var scanning by remember { mutableStateOf(false) }
     var diagText by remember { mutableStateOf("鸿讯检测：等待点框/扫码") }
     val webView = remember { makeWebView(context) }
+    val diagEnabledState = rememberUpdatedState(diagEnabled) // 同上汽：桥接闭包读当前值，关闭时不写状态重组
     fun eval(js: String) { webView.post { webView.evaluateJavascript(js, null) } }
 
     LaunchedEffect(Unit) {
         webView.addJavascriptInterface(WhBridge(context, "hongxun",
-            onScan = { scanning = true; diagText = "鸿讯检测：已收到扫码请求，打开扫码页" },
+            onScan = { scanning = true
+                if (diagEnabledState.value) diagText = "鸿讯检测：已收到扫码请求，打开扫码页" },
             onEvent = { name ->
-                if (name.startsWith("diag:")) diagText = "鸿讯检测：" + name.removePrefix("diag:")
+                if (name.startsWith("diag:") && diagEnabledState.value)
+                    diagText = "鸿讯检测：" + name.removePrefix("diag:")
             }), "WhBridge")
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
                 CookieManager.getInstance().flush()
                 val cred = CredentialVault.load(context, "hongxun")
-                view.evaluateJavascript(JS_FILL_INTO + JS_HX_AUTO + "window.__whDiagEnabled=$diagEnabled;" + jsLogin("hongxun", cred) + HONGXUN_TAP_JS, null)
+                view.evaluateJavascript(JS_FILL_INTO + JS_HX_AUTO + "window.__whDiagEnabled=${diagEnabledState.value};" + jsLogin("hongxun", cred) + HONGXUN_TAP_JS, null)
             }
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
                 val scheme = req.url.scheme ?: ""
