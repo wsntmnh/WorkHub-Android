@@ -56,7 +56,7 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
         ActivityResultContracts.RequestPermission()) { hasPermission = it }
     LaunchedEffect(Unit) { if (!hasPermission) launcher.launch(Manifest.permission.CAMERA) }
     var torch by remember { mutableStateOf(false) }
-    var hint by remember { mutableStateOf("对准车架号条码或钢印") }
+    var hint by remember { mutableStateOf("") }
     val done = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     val cameraRef = remember { arrayOfNulls<androidx.camera.core.Camera>(1) }
     val previewRef = remember { arrayOfNulls<PreviewView>(1) }
@@ -188,7 +188,9 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                     contentDescription = "手电筒", tint = Color.White)
             }
         }
-        Text(hint, color = Color.White, fontSize = 15.sp,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 56.dp))
+        if (hint.isNotEmpty()) {
+            Text(hint, color = Color.White, fontSize = 15.sp,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 56.dp))
+        }
     }
 }
