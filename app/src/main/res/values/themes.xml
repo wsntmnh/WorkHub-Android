@@ -4,7 +4,7 @@
         <item name="android:statusBarColor">#000000</item>
         <item name="android:navigationBarColor">#000000</item>
         <item name="android:windowLightStatusBar">false</item>
-        <!-- 窗口背景与扫码首屏一致（黑色），避免打开时先闪白再进相机画面 -->
-        <item name="android:windowBackground">#000000</item>
+        <!-- 窗口背景与主页浅色底一致（1.5.9，同步 iOS 白底根背景），避免打开软件时黑边/黑闪 -->
+        <item name="android:windowBackground">#F4F6FB</item>
     </style>
 </resources>
