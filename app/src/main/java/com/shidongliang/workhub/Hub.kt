@@ -318,7 +318,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean, flippingId: Int?, flip
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.5.0 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.5.1 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
@@ -356,13 +356,49 @@ private fun HomeScreen(order: List<Int>, locked: Boolean, flippingId: Int?, flip
     }
 }
 
-/** 右侧玻璃快捷条：蓝色小把手展开，扫码+另外三个软件，3 秒自动收起，可上下拖动。 */
+/** 右侧玻璃快捷条：蓝色小把手展开，扫码+另外三个软件，3 秒自动收起，可上下拖动。
+ *  防误打开：快捷条跟随手指移动，按钮相对手指不动，系统点击判定不会因拖动取消，
+ *  松手会误启动。故拖动距离超阈值（12dp）时标记取消本次点击，松手不启动；
+ *  正常轻点（未超阈值）照常启动。把手同理：拖动只移位不展开，轻点才展开。 */
 @Composable
 private fun SideSwitcher(active: Int, onScan: () -> Unit, onSwitch: (Int) -> Unit) {
     var expanded by remember(active) { mutableStateOf(false) }
     var offsetY by remember { mutableFloatStateOf(0f) }
     var dragY by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(expanded) { if (expanded) { delay(3000); expanded = false } }
+    // 拖动超阈值后置位，松手触发的点击被吞掉并消费此标记；
+    // 若拖动始于条身空白处没有点击跟随，标记在松手 800ms 后自动失效，不吞下一次轻点
+    var dragSuppressClick by remember { mutableStateOf(false) }
+    var suppressUntilMs by remember { mutableLongStateOf(0L) }
+    val dragCancelThresholdPx = with(LocalDensity.current) { 12.dp.toPx() }
+    var expandTick by remember { mutableIntStateOf(0) } // 拖动时重置 3 秒自动收起计时
+    fun onBarDragStart() { dragSuppressClick = false; expandTick++ }
+    fun onBarDrag(amount: Float) {
+        dragY += amount
+        if (kotlin.math.abs(dragY) > dragCancelThresholdPx) {
+            dragSuppressClick = true
+            // 拖动中（包括拖住不动）一直有效，直到松手后的点击被消费
+            suppressUntilMs = System.currentTimeMillis() + 60_000L
+        }
+    }
+    fun onBarDragEnd() {
+        offsetY = (offsetY + dragY).coerceIn(-600f, 600f); dragY = 0f; expandTick++
+        // 点击若还没触发，只给它 800ms 窗口被吞；已被消费则不再续期
+        if (dragSuppressClick) suppressUntilMs = System.currentTimeMillis() + 800L
+    }
+    fun onBarDragCancel() {
+        dragY = 0f
+        if (dragSuppressClick) suppressUntilMs = System.currentTimeMillis() + 800L
+    }
+    /** 轻点才执行；拖动超阈值后的松手点击直接吞掉。 */
+    fun guardedClick(action: () -> Unit) {
+        if (dragSuppressClick && System.currentTimeMillis() < suppressUntilMs) {
+            dragSuppressClick = false
+            return
+        }
+        dragSuppressClick = false
+        action()
+    }
+    LaunchedEffect(expanded, expandTick) { if (expanded) { delay(3000); expanded = false } }
     Box(Modifier.fillMaxSize().zIndex(5f), contentAlignment = Alignment.CenterEnd) {
         AnimatedVisibility(expanded,
             enter = slideInHorizontally { it } + fadeIn(),
@@ -376,29 +412,39 @@ private fun SideSwitcher(active: Int, onScan: () -> Unit, onSwitch: (Int) -> Uni
                         RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp))
                     .pointerInput(Unit) {
                         detectVerticalDragGestures(
-                            onDragEnd = { offsetY = (offsetY + dragY).coerceIn(-600f, 600f); dragY = 0f },
-                            onDragCancel = { dragY = 0f }
-                        ) { _, amount -> dragY += amount }
+                            onDragStart = { onBarDragStart() },
+                            onDragEnd = { onBarDragEnd() },
+                            onDragCancel = { onBarDragCancel() }
+                        ) { _, amount -> onBarDrag(amount) }
                     }
                     .padding(vertical = 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 if (active == 0 || active == 3) {
                     SwitcherItem(Icons.Filled.QrCodeScanner, "扫码", Color(0xFF2563EB)) {
-                        expanded = false; onScan()
+                        guardedClick { expanded = false; onScan() }
                     }
                 }
                 for (m in HUB_MODULES.filter { it.id != active }) {
-                    SwitcherItem(m.icon, m.title, m.color) { expanded = false; onSwitch(m.id) }
+                    SwitcherItem(m.icon, m.title, m.color) {
+                        guardedClick { expanded = false; onSwitch(m.id) }
+                    }
                 }
             }
         }
         if (!expanded) {
-            Box(Modifier.offset { IntOffset(0, offsetY.roundToInt()) }
+            Box(Modifier.offset { IntOffset(0, (offsetY + dragY).roundToInt()) }
                 .width(20.dp).height(68.dp)
                 .clip(RoundedCornerShape(topStart = 10.dp, bottomStart = 10.dp))
                 .background(Brush.linearGradient(listOf(Color(0xFF2563EB), Color(0xFF1D4ED8))))
-                .clickable { expanded = true },
+                .pointerInput(Unit) {
+                    detectVerticalDragGestures(
+                        onDragStart = { onBarDragStart() },
+                        onDragEnd = { onBarDragEnd() },
+                        onDragCancel = { onBarDragCancel() }
+                    ) { _, amount -> onBarDrag(amount) }
+                }
+                .clickable { guardedClick { expanded = true } },
                 contentAlignment = Alignment.Center) {
                 Icon(Icons.Filled.ChevronLeft, contentDescription = "快捷切换",
                     tint = Color.White, modifier = Modifier.size(16.dp))
