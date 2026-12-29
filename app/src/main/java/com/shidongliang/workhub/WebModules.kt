@@ -129,6 +129,95 @@ function whExcludedTap(target, cy){
 """
 
 
+// 鸿讯填入后自动搜索（同步 iOS 1.7.22）：同行「搜索/查询」点一次，
+ // 无按钮且搜索/查询形态框发 Enter 一次，再等新出现且关联本次 VIN 的
+ // 「确认」点一次；同框同 VIN 2.5 秒去重（扫码/左点共享），不点提交/保存。
+const val JS_HX_AUTO = """
+function whHxDiag(msg){ if(window.__whDiagEnabled){ try{ WhBridge.event('diag:'+msg); }catch(e){} } }
+function whHxAfterFill(target, v){
+  function norm(t){ return ((t||'')+'').replace(/\s+/g,''); }
+  function tap(el){ var r=el.getBoundingClientRect(), x=r.left+r.width/2, y=r.top+r.height/2;
+    var ev; try{ ev=new PointerEvent('click',{bubbles:true,cancelable:true,clientX:x,clientY:y,pointerId:1}); }
+    catch(e){ ev=new MouseEvent('click',{bubbles:true,cancelable:true,clientX:x,clientY:y}); }
+    el.dispatchEvent(ev); }
+  function confirms(){ var out=[];
+    document.querySelectorAll('button,a,[role="button"],div,span,uni-button').forEach(function(el){
+      if(norm(el.innerText||el.textContent||'')!=='确认') return;
+      var r=el.getBoundingClientRect(); if(r.width>0&&r.height>0) out.push(el); });
+    return out; }
+  function sig(el){ var r=el.getBoundingClientRect();
+    return Math.round(r.left/4)+','+Math.round(r.top/4)+','+Math.round(r.width/4)+','+Math.round(r.height/4); }
+  var pre=confirms(), preSigs=pre.map(sig), startHref=location.href;
+  function findSearch(){
+    var tr=target.getBoundingClientRect(); if(!tr||tr.width<=0) return null;
+    var tcy=(tr.top+tr.bottom)/2, best=null, bestScore=99, bestArea=0;
+    document.querySelectorAll('button,a,[role="button"],div,span,uni-button').forEach(function(el){
+      if(el===target) return;
+      var txt=norm(el.innerText||el.textContent||'');
+      if(txt!=='搜索'&&txt!=='查询') return;
+      var r=el.getBoundingClientRect();
+      if(r.width<=0||r.height<=0||r.width>200||r.height>90) return;
+      var score=99;
+      if(Math.abs((r.top+r.bottom)/2-tcy)<=Math.max(26,tr.height*0.7)
+         && r.left>=tr.right-8 && r.left-tr.right<=200) score=(txt==='搜索'?0:1);
+      else { var cur=target.parentElement;
+        for(var d=0;d<5&&cur;d++){ var cr=cur.getBoundingClientRect?cur.getBoundingClientRect():null;
+          var cnt=0; if(cur.querySelectorAll) cur.querySelectorAll('input,textarea').forEach(function(i){ if((i.type||'').toLowerCase()!=='hidden') cnt++; });
+          if(cr&&cr.height>0&&cr.height<=260&&cnt===1&&cur.contains(el)){ score=(txt==='搜索'?2:3); break; }
+          cur=cur.parentElement; } }
+      if(score>=99) return;
+      var area=r.width*r.height;
+      if(!best||score<bestScore||(score===bestScore&&area<bestArea)){ best=el; bestScore=score; bestArea=area; }
+    });
+    return best;
+  }
+  function searchLike(){
+    if((target.type||'').toLowerCase()==='search') return true;
+    if(/搜索|查询/.test(whVinHint(target))) return true;
+    var cur=target.parentElement;
+    for(var d=0;d<4&&cur;d++){ if(/搜索|查询/.test(whVinHint(cur))) return true; cur=cur.parentElement; }
+    return false;
+  }
+  setTimeout(function(){
+    if(location.href!==startHref) return;
+    if(((target.value||'')+'').toUpperCase()!==v.toUpperCase()) return;
+    var dup=(window.__whHxSearchEl===target&&window.__whHxSearchVin===v
+             &&Date.now()-(window.__whHxSearchAt||0)<2500);
+    if(!dup){
+      var btn=findSearch();
+      if(btn){ window.__whHxSearchAt=Date.now(); window.__whHxSearchVin=v; window.__whHxSearchEl=target; tap(btn); }
+      else if(searchLike()){
+        window.__whHxSearchAt=Date.now(); window.__whHxSearchVin=v; window.__whHxSearchEl=target;
+        ['keydown','keyup'].forEach(function(type){
+          var ev; try{ ev=new KeyboardEvent(type,{bubbles:true,cancelable:true,key:'Enter',code:'Enter',keyCode:13,which:13}); }
+          catch(e){ ev=document.createEvent('Event'); ev.initEvent(type,true,true); }
+          target.dispatchEvent(ev); });
+        if(target.parentElement){ try{ target.parentElement.dispatchEvent(
+          new CustomEvent('confirm',{bubbles:true,detail:{value:v}})); }catch(e){} }
+      }
+    }
+    var waited=0;
+    var timer=setInterval(function(){
+      waited+=100;
+      if(location.href!==startHref||waited>3000){ clearInterval(timer); return; }
+      var now=confirms();
+      for(var i=0;i<now.length;i++){
+        if(pre.indexOf(now[i])>=0||preSigs.indexOf(sig(now[i]))>=0) continue;
+        var node=now[i], related=false, bad=false;
+        for(var up=0;up<6&&node;up++){ var t=norm(node.innerText||node.textContent||'');
+          if(t.length<=300&&/失败|错误|异常|过期|删除|不存在|无权限/.test(t)){ bad=true; break; }
+          if(t.indexOf(v)>=0||(t.length<=300&&(t.indexOf('VIN')>=0||t.indexOf('车架号')>=0))){ related=true; break; }
+          node=node.parentElement; }
+        if(bad||!related) continue;
+        if(window.__whHxConfirmVin===v&&Date.now()-(window.__whHxConfirmAt||0)<2500){ clearInterval(timer); return; }
+        window.__whHxConfirmAt=Date.now(); window.__whHxConfirmVin=v;
+        tap(now[i]); clearInterval(timer); return;
+      }
+    },100);
+  },150);
+}
+"""
+
 // 页面判定优先 hash 路由：标题栏读不到（截图标题=读不到），但
 // hash=#/pages/inwarehouse/offlinescan?title=%E4%B8%8B... 解码 title 即页名，
 // 路径段 offlinescan 等关键词推断其它页；正文/标题只作兜底。
@@ -451,72 +540,138 @@ fun makeWebView(context: Context, desktopUa: Boolean = false): WebView {
 
 /** 上汽仓储：点 VIN 框开扫码，填后 6 位，自动点「确认」；入库/下线扫描成功进对应驳运。 */
 @Composable
-fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) {
+fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) {
     val context = LocalContext.current
     var scanning by remember { mutableStateOf(false) }
     var showShortcuts by remember { mutableStateOf(false) }
     val pendingChainRef = remember { arrayOfNulls<String>(1) } // 入库驳运/下线驳运（普通引用，避免状态捕获竞态）
     val lastScanRef = remember { arrayOf("", 0L) } // 同VIN防扫码回调双触发（新token会绕过JS阶段锁）
     var lastVin6 by remember { mutableStateOf("") }
+    var diagText by remember { mutableStateOf("上汽检测：等待点框/扫码") }
+    val vinBlockedRef = remember { arrayOfNulls<String>(1) } // mismatch/unverified：不进驳运链
     var chainToken by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
     val webView = remember { makeWebView(context) }
 
     fun eval(js: String) { webView.post { webView.evaluateJavascript(js, null) } }
-    fun fillAndConfirm(vin6: String, token: Int = 0, stage: String = "scan") {
-        // 对齐 iOS：填入前记录已有按钮，只点填入后新出现的 选择→开始驳运，无弹窗点新确认，每种一次
+    fun fillAndConfirm(fullVin: String, token: Int = 0, stage: String = "scan") {
+        val vin6 = fullVin.takeLast(6)
+        val full = if (fullVin.length == 17) fullVin.uppercase() else ""
+        // 同步 iOS 1.7.20-1.7.23：阶段隔离（扫描页选择/确认、无计划选择或确认一次后停、
+        // 查询/检查只确认、驳运页选择→开始驳运）；只点填入后新出现按钮；
+        // 弹窗/卡片完整 VIN 与扫描完整 VIN 全等才点，不相同/无完整 VIN 停住提示，
+        // 不能只比后6位；不点提交/保存。
         eval("""(function(){ $JS_FILL_INTO $JS_ROUTE
           var stageKey='$token-$stage-$vin6';
           window.__whStages=window.__whStages||{};
           if(window.__whStages[stageKey]) return; window.__whStages[stageKey]=true;
           window.__whStage=stageKey;
+          var page=whHashPage().page||'';
+          var isNoPlan=page.indexOf('无计划')>=0;
+          var isQuery=/查询|检查/.test(page);
+          var isTransfer=('$stage'==='transfer'||/驳运/.test(page))&&!isNoPlan;
           if('$stage'==='scan'){ window.__whResultBase=whResultSig(); window.__whHashBase=whHashPath(); }
+          var startHref=location.href;
+          function normT(t){ return ((t||'')+'').replace(/\s+/g,''); }
+          function named(name){ var out=[];
+            document.querySelectorAll('button,div,span,a').forEach(function(b){
+              if(normT(b.innerText||b.textContent||'')===name){ var r=b.getBoundingClientRect();
+                if(r.width>0&&r.height>0) out.push(b); }});
+            return out; }
+          function sig(el){ var r=el.getBoundingClientRect();
+            return Math.round(r.left/4)+','+Math.round(r.top/4)+','+Math.round(r.width/4)+','+Math.round(r.height/4); }
+          var autoNames=isNoPlan?['确认','选择']:(isTransfer?['确认','选择','开始驳运']:(isQuery?['确认']:['确认','选择']));
+          var pre=[], preSigs=[];
+          autoNames.forEach(function(n){ named(n).forEach(function(el){ pre.push(el); preSigs.push(sig(el)); }); });
+          var vinBlocked='';
+          function vinVerdict(el){
+            if(!'$full') return 'unverified';
+            var node=el;
+            for(var up=0;up<8&&node;up++){
+              var t=normT(node.innerText||node.textContent||'').toUpperCase();
+              if(t.length<=300&&/失败|错误|异常|过期|删除|不存在|无权限/.test(t)) return 'unverified';
+              var found=[], re=/[A-HJ-NPR-Z0-9]{17}/g, m;
+              while((m=re.exec(t))!==null){
+                var before=m.index>0?t.charAt(m.index-1):'', after=t.charAt(m.index+17);
+                if(/[A-Z0-9]/.test(before)||/[A-Z0-9]/.test(after)) continue;
+                found.push(m[0]);
+              }
+              if(found.length) return found.indexOf('$full')>=0?'match':'mismatch';
+              if(t.length>500) break;
+              node=node.parentElement;
+            }
+            return 'unverified';
+          }
           var fillTries=0, filledOk=false;
           function doFill(){
             var el=whFindVinInput();
-            window.__whFillState='$stage '+(el?'找到VIN框':'等VIN框')+' 第'+(fillTries+1)+'次';
             if(!el) return false;
             if(el.value!=='$vin6') whFillInto(el, '$vin6', true);
-            window.__whFillState='$stage 已填$vin6 值='+el.value;
             return el.value==='$vin6';
           }
           filledOk=doFill();
-          var clicked={}, waited=0, lastAct=0;
+          var clicked={}, waited=0, lastAct=0, reported=false;
+          function reportBlocked(){
+            if(reported||!vinBlocked) return; reported=true;
+            try{ WhBridge.event(vinBlocked==='mismatch'?'vinmismatch':'vinunverified'); }catch(e){}
+          }
           var timer=setInterval(function(){
             if(window.__whStage!==stageKey){ clearInterval(timer); return; }
-            waited+=200; var acted=false;
-            if(!filledOk || (whFindVinInput() && whFindVinInput().value!=='' && whFindVinInput().value!=='$vin6' && !clicked['选择'])){
-              if(fillTries<2 && waited%600<200){ fillTries++; filledOk=doFill(); }
-              if(!filledOk && waited<5000) return;
+            if(location.href!==startHref){ clearInterval(timer); return; }
+            waited+=100; var acted=false;
+            if(!filledOk){
+              if(fillTries<2&&waited%600<100){ fillTries++; filledOk=doFill(); }
+              if(!filledOk&&waited<5000) return;
             }
-            if('$stage'==='transfer' && !filledOk) return;
+            if(isTransfer&&!filledOk) return;
             function tryClick(name){
               if(clicked[name]) return false;
-              var cands=[];
-              document.querySelectorAll('button,div,span,a').forEach(function(b){
-                if((b.innerText||'').trim()===name){ var r=b.getBoundingClientRect(); if(r.width>0&&r.height>0) cands.push(b); }});
-              if(cands.length>0){ var cb=cands[cands.length-1];
-              var chain=[cb];
-              chain.forEach(function(el){
-                var r=el.getBoundingClientRect(); var x=r.left+r.width/2, y=r.top+r.height/2;
-                ['pointerdown','pointerup','click'].forEach(function(type){
-                  var ev; try{ ev=new PointerEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,pointerId:1}); }catch(e){ ev=new MouseEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y}); }
-                  el.dispatchEvent(ev);});
-              }); clicked[name]=true; window.__whFillState='$stage 已点'+name+'(一次)'; return true; }
-              return false;
+              var best=null,bestArea=0;
+              named(name).forEach(function(b){
+                if(pre.indexOf(b)>=0||preSigs.indexOf(sig(b))>=0) return;
+                var verdict=vinVerdict(b);
+                if(verdict!=='match'){
+                  if(verdict==='mismatch') vinBlocked='mismatch';
+                  else if(!vinBlocked) vinBlocked='unverified';
+                  return;
+                }
+                var r=b.getBoundingClientRect(), area=r.width*r.height;
+                if(!best||area<bestArea){ best=b; bestArea=area; }
+              });
+              if(!best) return false;
+              var r=best.getBoundingClientRect(), x=r.left+r.width/2, y=r.top+r.height/2;
+              ['pointerdown','pointerup','click'].forEach(function(type){
+                var ev; try{ ev=new PointerEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,pointerId:1}); }
+                catch(e){ ev=new MouseEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y}); }
+                best.dispatchEvent(ev);});
+              clicked[name]=true; return true;
             }
-            var resChanged = ('$stage'==='scan' && window.__whResultBase!==undefined
-              && whResultSig()!==window.__whResultBase
-              && whResultSig().toUpperCase().indexOf('$vin6')>=0);
-            if(resChanged){ clicked['选择']=true; window.__whFillState='$stage 结果已出不点选择(防二次)'; clearInterval(timer); return; }
-            if('$stage'==='scan' && waited<1800 && !clicked['选择']){ /* 等输入自动查询,结果先出就不点选择 */ }
-            else if(tryClick('选择')) acted=true;
-            else if(clicked['选择'] && '$stage'==='transfer' && document.body.innerText.indexOf('结束驳运')<0 && (document.body.innerText.indexOf('目标库位')>=0 || document.body.innerText.indexOf('开始驳运')>=0) && waited-lastAct>800 && tryClick('开始驳运')) acted=true;
-            else if(clicked['选择'] && '$stage'!=='transfer' && document.body.innerText.indexOf('结束驳运')<0 && tryClick('开始驳运')) acted=true;
-            else if(!clicked['选择'] && tryClick('确认')) acted=true;
+            var resChanged=('$stage'==='scan'&&window.__whResultBase!==undefined
+              &&whResultSig()!==window.__whResultBase
+              &&whResultSig().toUpperCase().indexOf('$vin6')>=0);
+            if(resChanged&&!clicked['选择']){ clearInterval(timer); return; }
+            vinBlocked='';
+            if(!isQuery&&!clicked['选择']&&tryClick('选择')){
+              acted=true;
+              if(isNoPlan){ clearInterval(timer); return; }
+            }
+            if(isTransfer&&!acted&&vinBlocked!=='mismatch'&&(clicked['选择']||waited>900)
+               &&document.body.innerText.indexOf('结束驳运')<0&&tryClick('开始驳运')) acted=true;
+            if(!acted&&vinBlocked!=='mismatch'&&!clicked['确认']&&!clicked['选择']&&tryClick('确认')){
+              acted=true;
+              if(isNoPlan){ clearInterval(timer); return; }
+            }
+            if(clicked['开始驳运']){ clearInterval(timer); return; }
+            if(!clicked['选择']&&!clicked['确认']&&vinBlocked==='mismatch'&&waited>900){
+              reportBlocked(); clearInterval(timer); return;
+            }
             if(acted) lastAct=waited;
-            if(clicked['开始驳运'] || waited>15000 || (waited-lastAct>3500 && (clicked['确认']||clicked['选择'])) || (!clicked['确认']&&!clicked['选择']&&waited>3000)) clearInterval(timer);
-          },200);
+            if(waited>6000||(waited-lastAct>1200&&(clicked['确认']||clicked['选择']))
+               ||(!clicked['确认']&&!clicked['选择']&&waited>3000)){
+              if(!clicked['选择']&&!clicked['确认']) reportBlocked();
+              clearInterval(timer);
+            }
+          },100);
         })();""")
     }
     fun gotoShortcut(parent: String, child: String, token: Int = -1, after: (() -> Unit)? = null) {
@@ -544,15 +699,27 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
 
     LaunchedEffect(Unit) {
         webView.addJavascriptInterface(WhBridge(context, "vwms",
-            onScan = { scanning = true }, onEvent = { name ->
-                pendingChainRef[0] = when (name) { "offline" -> "下线驳运"; "inbound" -> "入库驳运"; else -> null }
-                
+            onScan = { scanning = true; diagText = "上汽检测：已收到扫码请求，打开扫码页" },
+            onEvent = { name ->
+                when {
+                    name.startsWith("diag:") -> diagText = "上汽检测：" + name.removePrefix("diag:")
+                    name == "vinmismatch" -> {
+                        vinBlockedRef[0] = name; pendingChainRef[0] = null
+                        Toast.makeText(context, "车架号不一致，未自动确认，请核对", Toast.LENGTH_LONG).show()
+                    }
+                    name == "vinunverified" -> {
+                        vinBlockedRef[0] = name; pendingChainRef[0] = null
+                        Toast.makeText(context, "未比对到完整车架号，未自动确认，请核对", Toast.LENGTH_LONG).show()
+                    }
+                    else -> pendingChainRef[0] = when (name) {
+                        "offline" -> "下线驳运"; "inbound" -> "入库驳运"; else -> null }
+                }
             }), "WhBridge")
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
                 CookieManager.getInstance().flush()
                 val cred = CredentialVault.load(context, "vwms")
-                view.evaluateJavascript(JS_FILL_INTO + jsLogin("vwms", cred) + VWMS_TAP_JS, null)
+                view.evaluateJavascript(JS_FILL_INTO + "window.__whDiagEnabled=$diagEnabled;" + jsLogin("vwms", cred) + VWMS_TAP_JS, null)
             }
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
                 val scheme = req.url.scheme ?: ""
@@ -562,9 +729,11 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
         webView.loadUrl("https://vwms-pv.saicmotor.com/mobile/")
     }
     LaunchedEffect(scanSignal) { if (scanSignal) { scanning = true; onScanHandled() } }
+    LaunchedEffect(diagEnabled) { eval("window.__whDiagEnabled=$diagEnabled;") }
 
     Box(Modifier.fillMaxSize()) {
         AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
+        if (diagEnabled) DiagStrip(diagText)
         // 顶部工具条：快捷 / 记录 / 刷新
         Row(Modifier.align(Alignment.TopEnd).zIndex(3f).padding(top = 28.dp, end = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -578,6 +747,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                 if (vin == lastScanRef[0] && nowMs - (lastScanRef[1] as Long) < 3000) return@NativeScanOverlay
                 lastScanRef[0] = vin; lastScanRef[1] = nowMs
                 chainToken++
+                vinBlockedRef[0] = null
                 val myToken = chainToken
                 val myVin6 = vin.takeLast(6)
                 lastVin6 = myVin6
@@ -598,7 +768,7 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                     (t.indexOf('下线扫描')>=0?'offline':(t.indexOf('入库扫描')>=0?'inbound':'other'))));
                 })();""")
                 Toast.makeText(context, "识别成功 "+myVin6, Toast.LENGTH_SHORT).show()
-                fillAndConfirm(myVin6, myToken, "scan")
+                fillAndConfirm(vin, myToken, "scan")
                 scope.launch {
                     // 轮询成功提示最多 12 秒，成功后退管理再进驳运自动填
                     val pollStart = System.currentTimeMillis()
@@ -613,12 +783,12 @@ fun VwmsModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) 
                                 "(function(){ $JS_FILL_INTO $JS_ROUTE var res=whResultSig(); var resChanged=window.__whResultBase!==undefined && res!==window.__whResultBase && res.toUpperCase().indexOf('$myVin6')>=0; var t=document.body.innerText||''; var succ=t.indexOf('扫描成功')>=0 && t.toUpperCase().indexOf('$myVin6')>=0; return resChanged || succ; })();"
                             ) { r -> success = r == "true" }
                             delay(200)
-                            if (success && pendingChainRef[0] != null && myToken == chainToken) {
+                            if (success && pendingChainRef[0] != null && myToken == chainToken && vinBlockedRef[0] == null) {
                                 done = true
                                 val parent = if (pendingChainRef[0] == "下线驳运") "下线管理" else "入库管理"
                                 val child = pendingChainRef[0]!!
                                 pendingChainRef[0] = null
-                                gotoShortcut(parent, child, myToken) { if (myToken == chainToken) fillAndConfirm(myVin6, myToken, "transfer") }
+                                gotoShortcut(parent, child, myToken) { if (myToken == chainToken && vinBlockedRef[0] == null) fillAndConfirm(vin, myToken, "transfer") }
                             }
                         }
                     }
@@ -662,7 +832,10 @@ const val VWMS_TAP_JS = """
   document.addEventListener('click', function(e){
     if(e && !e.isTrusted) return;
     var el=e.target;
-    if(!whIsVinInput(el)) return;
+    if(!whIsVinInput(el)){
+      if(window.__whDiagEnabled){ try{ WhBridge.event('diag:点框判定：没认出 VIN 框'); }catch(e2){} }
+      return;
+    }
     var cy=(typeof e.clientY==='number') ? e.clientY
       : (el.getBoundingClientRect().top+el.getBoundingClientRect().bottom)/2;
     if(whExcludedTap(el, cy)) return;
@@ -676,20 +849,24 @@ const val VWMS_TAP_JS = """
 
 /** 鸿讯物流：红框区（右 28%）点按扫码填完整 VIN，左侧点按自动填上次 VIN。 */
 @Composable
-fun HongXunModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) {
+fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) {
     val context = LocalContext.current
     var scanning by remember { mutableStateOf(false) }
+    var diagText by remember { mutableStateOf("鸿讯检测：等待点框/扫码") }
     val webView = remember { makeWebView(context) }
     fun eval(js: String) { webView.post { webView.evaluateJavascript(js, null) } }
 
     LaunchedEffect(Unit) {
         webView.addJavascriptInterface(WhBridge(context, "hongxun",
-            onScan = { scanning = true }, onEvent = {}), "WhBridge")
+            onScan = { scanning = true; diagText = "鸿讯检测：已收到扫码请求，打开扫码页" },
+            onEvent = { name ->
+                if (name.startsWith("diag:")) diagText = "鸿讯检测：" + name.removePrefix("diag:")
+            }), "WhBridge")
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
                 CookieManager.getInstance().flush()
                 val cred = CredentialVault.load(context, "hongxun")
-                view.evaluateJavascript(JS_FILL_INTO + jsLogin("hongxun", cred) + HONGXUN_TAP_JS, null)
+                view.evaluateJavascript(JS_FILL_INTO + JS_HX_AUTO + "window.__whDiagEnabled=$diagEnabled;" + jsLogin("hongxun", cred) + HONGXUN_TAP_JS, null)
             }
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
                 val scheme = req.url.scheme ?: ""
@@ -699,17 +876,19 @@ fun HongXunModule(active: Boolean, scanSignal: Boolean, onScanHandled: () -> Uni
         webView.loadUrl("https://www.hongxunyun.cn/wms-app/pages/login/index?redirect=%252Fpages%252Fhome%252Findex")
     }
     LaunchedEffect(scanSignal) { if (scanSignal) { scanning = true; onScanHandled() } }
+    LaunchedEffect(diagEnabled) { eval("window.__whDiagEnabled=$diagEnabled;") }
 
     Box(Modifier.fillMaxSize()) {
         AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
+        if (diagEnabled) DiagStrip(diagText)
         if (scanning) {
             NativeScanOverlay(onCancel = { scanning = false }) { vin ->
                 scanning = false
                 saveWarehouseRecord(context, "鸿讯物流", vin)
-                eval("""(function(){ $JS_FILL_INTO
-                  window.__whLastVin='$vin';
+                eval("""(function(){ $JS_FILL_INTO $JS_HX_AUTO
+                  window.__whLastVin='$vin'; window.__whLastVinAt=Date.now();
                   var el=whFindVinInput();
-                  if(el) whFillInto(el, '$vin');
+                  if(el){ whFillInto(el, '$vin'); whHxAfterFill(el, '$vin'); }
                 })();""")
             }
         }
@@ -777,11 +956,18 @@ const val HONGXUN_TAP_JS = """
     if(!touch) return;
     var cx=touch.clientX, cy=touch.clientY;
     var el=document.elementFromPoint(cx, cy) || e.target;
+    // 登录框不扫不填（同步 iOS 1.7.18）
+    var pw=document.querySelector('input[type=password]');
+    if(pw){ var pr=pw.getBoundingClientRect(); if(pr.width>0&&pr.height>0) return; }
+    if(el && el.getAttribute && /username|current-password|new-password|one-time-code/
+        .test((el.getAttribute('autocomplete')||'').toLowerCase())) return;
     if(whExcludedTap(el, cy)) return;
     var bandInput=vinInputInBand(cy);
     var scanRow=labelBand('扫VIN码', cy);
     var redBox=cx >= window.innerWidth * 0.72;
-    if(!bandInput && !scanRow && !(redBox && placeholderInBand(cy))) return;
+    if(!bandInput && !scanRow && !(redBox && placeholderInBand(cy))){
+      whHxDiag('点框判定：没认出 VIN 框'); return;
+    }
     if(redBox){
       e.preventDefault(); e.stopPropagation();
       if(el && el.blur) el.blur();
@@ -796,12 +982,15 @@ const val HONGXUN_TAP_JS = """
     if(!target) return;
     var pm=((document.body.innerText||'')+'').match(/[A-HJ-NPR-Z0-9]{17}/g) || [];
     var uniq=[...new Set(pm)];
-    var fillVin=uniq.length===1 ? uniq[0] : (window.__whLastVin || '');
+    var lastFresh=(window.__whLastVin && Date.now()-(window.__whLastVinAt||0)<600000)
+      ? window.__whLastVin : '';
+    var fillVin=uniq.length===1 ? uniq[0] : lastFresh;
     if(!fillVin) return;
     e.preventDefault(); e.stopPropagation();
     if(fillVin===lastAutoFillVin && Date.now()-lastAutoFillAt<3000) return;
     lastAutoFillVin=fillVin; lastAutoFillAt=Date.now();
     whFillInto(target, fillVin);
+    whHxAfterFill(target, fillVin);
   }, true);
 })();
 """
@@ -832,6 +1021,17 @@ private fun ToolChip(text: String, onClick: () -> Unit) {
     Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.9f),
         shadowElevation = 2.dp, onClick = onClick) {
         Text(text, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+    }
+}
+
+/** 检测小条（底部，默认关闭，主页设置开关控制，同步 iOS 1.7.26）。 */
+@Composable
+private fun BoxScope.DiagStrip(text: String) {
+    Surface(shape = RoundedCornerShape(50), color = Color.Black.copy(alpha = 0.72f),
+        modifier = Modifier.align(Alignment.BottomCenter).zIndex(3f)
+            .padding(bottom = 18.dp, start = 24.dp, end = 24.dp)) {
+        Text(text, color = Color.White, fontSize = 13.sp, maxLines = 1,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
     }
 }
 
