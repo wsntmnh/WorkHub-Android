@@ -512,14 +512,14 @@ class WhBridge(
     @JavascriptInterface fun event(name: String) { onEvent(name) }
 }
 
-/** 快捷条切换转场时冻结全部网页层（1.5.6 流畅优化，1.5.7 cube/arc slide 沿用）：
+/** 快捷条切换转场时冻结全部网页层（1.5.6 流畅优化，1.5.8 多任务卡片叠放转场沿用）：
  *  卡顿根因之一是转场动画每帧变换全屏 WebView，而页面 JS 定时器/动画
  *  持续 invalidate，网页层被迫逐帧重绘，无法只变换缓存纹理。
  *  freeze：WebView 切硬件层（内容预合成一张纹理缓存）+ onPause +
  *  pauseTimers（停 JS 定时器/页面动画，不再产生重绘）；
- *  转场期间动画只对缓存纹理做 translation/rotationY/scale/alpha 变换（transform-only）。
+ *  转场期间动画只对缓存纹理做 translation/scale/alpha 变换（transform-only，纹理由 Hub 预合成两帧）。
  *  unfreeze：恢复图层类型、onResume、resumeTimers，页面状态/登录态不变，
- *  JS 定时器只是暂停约 0.56 秒后继续。弱引用登记，模块销毁自动失效。 */
+ *  JS 定时器只是暂停约 0.52 秒后继续。弱引用登记，模块销毁自动失效。 */
 object WebFreeze {
     private val views: MutableSet<WebView> =
         java.util.Collections.newSetFromMap(java.util.WeakHashMap<WebView, Boolean>())
