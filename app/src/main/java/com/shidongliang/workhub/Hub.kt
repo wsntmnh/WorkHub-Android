@@ -90,6 +90,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.math.abs
+import kotlin.math.sin
 import kotlin.math.roundToInt
 
 // 仓储工作台安卓版 1.0.1：对齐 iOS 1.6.6 四合一形态。
@@ -160,75 +161,73 @@ fun HubApp() {
     var hongxunDiag by remember { mutableStateOf(prefs.getBoolean("hongxun.diag.enabled", false)) }
     // 主页点击打开效果（1.5.2，1.5.4 放慢）：软件界面由小变大、中心放大展开（scale zoom）+淡入，
     // 替代原卡片翻转；主页/快捷条玻璃效果保留。右滑返回不走此动画，
-    // 快捷条切换走下面的 Foldy 折叠分屏效果（1.5.5）。
+    // 快捷条切换走下面的 cube/arc slide 转场（1.5.7）。
     var openingId by remember { mutableStateOf<Int?>(null) }
     val openProgress = remember { Animatable(0f) } // 预置 0，回主页时复位
     var openJob by remember { mutableStateOf<Job?>(null) }
-    // 右侧快捷条切换 Foldy 折叠分屏（1.5.5 效果，1.5.6 流畅优化）：
-    // 旧软件绕屏幕中央竖直铰链折叠翻走（rotationY 0→-82° + cameraDistance
-    // 透视 + 变暗 + 轻微缩小左移），折到侧面对准铰链时换新软件，
-    // 新软件从侧面折叠状态展开翻正（rotationY 82°→0、由暗转亮、放大回正），
-    // 同一翻转方向连续完成，全程约 0.65 秒。模块常驻不重建、登录态不变。
-    // 1.5.5 卡顿根因（1.5.6 逐项修）：
-    // ① 全屏层 shadowElevation=24dp + 圆角 clip：rotationY 每帧变化，
-    //    阴影模糊与裁切路径逐帧重算，是最贵的一笔；
-    // ② 额外全屏黑色遮罩层逐帧改 alpha：多一层全屏 overdraw；
-    // ③ WebView 页面 JS/动画持续 invalidate，变换全屏网页时逐帧重绘，
-    //    没法只变换缓存纹理；且新屏 alpha=0 的前半程图层没预热，
-    //    中点才首次合成，必然掉一帧；
-    // ④ 主页（渐变+四卡片阴影/描边）+ 深色衬底 + 停靠模块全在折叠层
-    //    下面参与绘制，多层全屏 overdraw；
-    // ⑤ graphicsLayer 未赋值的属性会保留旧值：折走的旧屏 rotationY=-82°
-    //    没复位，回主页再点开它会残留侧面角度（潜在 bug，一并修）。
-    // 1.5.6 修法：去阴影去圆角裁切、变暗并入同一图层 alpha（删遮罩层）、
-    // 折叠前 WebFreeze 冻结网页（硬件层预合成纹理+停 JS 定时器）并等一帧
-    // 预热两屏纹理、隐藏半程 alpha 留 0.01 保纹理常驻、折叠中主页不组合
-    // 且根背景直接深色（删衬底层）、停靠模块 alpha=0 跳过绘制、
-    // 非折叠分支全属性复位。动画每帧只改 rotationY/scale/translation/alpha，
-    // 进度只在 graphicsLayer lambda 里读（绘制阶段），不逐帧重组——
-    // transform-only，目标 60fps。foldFrom=折走旧模块，active=展开新模块。
-    var foldFrom by remember { mutableStateOf<Int?>(null) }
-    var folding by remember { mutableStateOf(false) }
-    val foldProgress = remember { Animatable(0f) }
-    var foldJob by remember { mutableStateOf<Job?>(null) }
-    val foldGen = remember { intArrayOf(0) } // 防旧折叠 finally 解冻新折叠
+    // 右侧快捷条切换 cube/arc slide（1.5.7，第二种 ViewIsComming 类流畅转场仿实现，
+    // 替代 1.5.5/1.5.6 Foldy 折叠——不再绕中央铰链折到侧面、不再中点换屏）：
+    // 旧、新两屏全程同时可见、共用一条竖直接缝整屏滑动：新屏从右侧滑入、
+    // 旧屏向左滑出，接缝 x = 屏宽×(1-p) 两屏严丝合缝（旧屏右边缘=新屏左边缘）；
+    // 旧屏绕其右边缘（接缝）rotationY 0→-38°、新屏绕其左边缘（接缝）38°→0，
+    // 像立方体相邻两面转过来（角度取 38° 而非 90°：90° 时中途两面各投影
+    // 0.71 屏宽、两侧大面积裁切且文字严重变形，38° 中途各 19° 投影约
+    // 0.95 屏宽，只有轻微透视收窄，滑动感为主、cube 感为辅，更流畅）；
+    // 弧线感：两屏同步 scale 1→0.965→1（sin(πp) 弧线，中途略缩、两端回正）
+    // + 同步上移 sin(πp)×2.5%屏宽再落回，轨迹走弧线而非直线；
+    // 明暗：旧屏 alpha 1→0.72 渐暗（转离正面）、新屏 0.72→1 渐亮（转正），
+    // 变暗并入本层 alpha 透出深色根背景，不叠遮罩层。全程约 0.56 秒，
+    // FastOutSlowIn 缓动（起步快、落定柔，无中点停顿）。
+    // 流畅做法沿用 1.5.6 逐项优化：去阴影去圆角裁切（逐帧重算最贵）、
+    // 无额外遮罩层、转场前 WebFreeze 冻结网页（硬件层预合成纹理+停 JS
+    // 定时器，动画只变换缓存纹理）并等一帧预热、转场中主页不组合且根
+    // 背景直接深色、停靠模块 alpha=0 跳过绘制、非转场分支全属性复位
+    // （graphicsLayer 未赋值属性保留旧值，不复位会残留角度/位移）。
+    // 进度只在 graphicsLayer lambda 里读（绘制阶段），不逐帧重组；
+    // 每帧只改 translation/rotationY/scale/alpha，transform-only。
+    // 模块常驻不重建、登录态不变。switchFrom=滑出旧模块，active=滑入新模块。
+    var switchFrom by remember { mutableStateOf<Int?>(null) }
+    var switching by remember { mutableStateOf(false) }
+    val switchProgress = remember { Animatable(0f) }
+    var switchJob by remember { mutableStateOf<Job?>(null) }
+    val switchGen = remember { intArrayOf(0) } // 防旧转场 finally 解冻新转场
     val scope = rememberCoroutineScope()
     var dragX by remember { mutableFloatStateOf(0f) }
     var scanRequest by remember { mutableStateOf<Int?>(null) } // 哪个模块请求扫码 0/3
     val widthPx = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
 
-    fun cancelFold() {
-        foldGen[0]++
-        foldJob?.cancel(); foldJob = null; folding = false; foldFrom = null
+    fun cancelSwitch() {
+        switchGen[0]++
+        switchJob?.cancel(); switchJob = null; switching = false; switchFrom = null
         WebFreeze.unfreeze()
     }
     fun open(id: Int) {
-        // 右侧快捷条切换 Foldy 折叠：旧软件绕竖直铰链折叠翻走、
-        // 新软件折叠展开翻正，约 0.65 秒。折叠中忽略重复切换
-        // （快捷条此时也隐藏），防连点错位。
+        // 右侧快捷条切换 cube/arc slide：新软件从右侧滑入、旧软件向左
+        // 滑出，两屏共用接缝同步滑动+绕接缝轻转+弧线缩放，约 0.56 秒。
+        // 转场中忽略重复切换（快捷条此时也隐藏），防连点错位。
         val from = active
-        if (folding || from == id) return
+        if (switching || from == id) return
         openJob?.cancel(); openJob = null; openingId = null
         scope.launch { openProgress.snapTo(0f) }
         visited = visited + id // 目标模块先常驻组合，展开时不重建、登录态不变
         dragX = 0f
         if (from == null) { active = id; return }
-        val gen = ++foldGen[0]
-        foldJob = scope.launch {
+        val gen = ++switchGen[0]
+        switchJob = scope.launch {
             try {
-                foldProgress.snapTo(0f)
+                switchProgress.snapTo(0f)
                 // 预合成：先冻结网页层（硬件层纹理+停 JS 重绘），再同步翻转
-                // folding/active（旧屏正对、新屏 alpha 0.01 侧面待命，无闪屏），
-                // 等一帧让两屏纹理都上传 GPU 后才开始动画，
-                // 首帧与中点换屏都不再现合成纹理掉帧。
+                // switching/active（p=0 时旧屏正对全屏、新屏整屏停在右侧
+                // 屏外，接缝在右边缘，无闪屏），等一帧让两屏纹理都上传
+                // GPU 后才开始动画，首帧不现合成纹理掉帧。
                 WebFreeze.freeze()
-                foldFrom = from; active = id; folding = true
+                switchFrom = from; active = id; switching = true
                 withFrameNanos { }
-                foldProgress.animateTo(1f,
-                    tween(durationMillis = 650, easing = CubicBezierEasing(0.4f, 0f, 0.2f, 1f)))
+                switchProgress.animateTo(1f,
+                    tween(durationMillis = 560, easing = CubicBezierEasing(0.4f, 0f, 0.2f, 1f)))
             } finally {
-                if (foldGen[0] == gen) {
-                    folding = false; foldFrom = null; foldJob = null
+                if (switchGen[0] == gen) {
+                    switching = false; switchFrom = null; switchJob = null
                     WebFreeze.unfreeze()
                 }
             }
@@ -236,7 +235,7 @@ fun HubApp() {
     }
     fun openWithZoom(id: Int) {
         if (openingId != null || active != null) return
-        cancelFold()
+        cancelSwitch()
         openingId = id
         visited = visited + id; active = id; dragX = 0f
         openJob = scope.launch {
@@ -249,7 +248,7 @@ fun HubApp() {
         }
     }
     fun goHome() {
-        cancelFold()
+        cancelSwitch()
         openJob?.cancel(); openJob = null; openingId = null
         scope.launch { openProgress.snapTo(0f) }
         active = null; dragX = 0f
@@ -265,11 +264,11 @@ fun HubApp() {
 
     BackHandler(enabled = active != null) { goHome() }
 
-    // 折叠中根背景直接深色衬托折叠面，不再叠一层全屏衬底（少一层 overdraw）
-    Box(Modifier.fillMaxSize().background(if (folding) Color(0xFF0B0F1A) else Color(0xFFF4F6FB))) {
-        // 主页（常驻底层）；折叠中不组合：渐变+卡片阴影不参与折叠帧绘制，
-        // 处置成本落在动画开始前的预热帧，折叠完恢复（主页无重要状态）
-        if (!folding) HomeScreen(order, locked,
+    // 转场中根背景直接深色衬托两屏明暗，不再叠一层全屏衬底（少一层 overdraw）
+    Box(Modifier.fillMaxSize().background(if (switching) Color(0xFF0B0F1A) else Color(0xFFF4F6FB))) {
+        // 主页（常驻底层）；转场中不组合：渐变+卡片阴影不参与转场帧绘制，
+        // 处置成本落在动画开始前的预热帧，转场完恢复（主页无重要状态）
+        if (!switching) HomeScreen(order, locked,
             vwmsDiag, hongxunDiag,
             onVwmsDiag = { vwmsDiag = it; prefs.edit().putBoolean("vwms.diag.enabled", it).apply() },
             onHongxunDiag = { hongxunDiag = it; prefs.edit().putBoolean("hongxun.diag.enabled", it).apply() },
@@ -285,22 +284,22 @@ fun HubApp() {
             onToggleLock = { locked = !locked; prefs.edit().putBoolean("locked", locked).apply() })
 
         // 模块层：访问过的常驻不刷新，当前模块全屏，其余移出屏幕外（右侧停靠，
-        // alpha=0 跳过绘制）。快捷切换折叠中：旧、新两屏都在原位绕中央竖直
-        // 铰链翻转——前半程旧屏 rotationY 0→-82° 折走变暗，后半程新屏
-        // 82°→0 展开翻正由暗转亮；中点两屏都侧面对准铰链（近乎一条线）
-        // 时互换可见性，隐藏半程 alpha 留 0.01 保预合成纹理常驻不掉帧。
-        // 进度只在 graphicsLayer lambda 里读，只走绘制阶段不逐帧重组；
-        // 每帧只改变换属性、无阴影模糊无圆角裁切无遮罩层，transform-only。
+        // alpha=0 跳过绘制）。快捷切换 cube/arc slide 中：旧、新两屏全程
+        // 同时滑动、共用竖直接缝（旧屏右边缘=新屏左边缘=x 屏宽×(1-p)），
+        // 各自绕接缝 rotationY 轻转（旧 0→-38°、新 38°→0）+ 同步弧线
+        // scale/上移 + 明暗交替；进度只在 graphicsLayer lambda 里读，
+        // 只走绘制阶段不逐帧重组；每帧只改变换属性、无阴影模糊无圆角
+        // 裁切无遮罩层，transform-only。
         for (m in HUB_MODULES) {
             if (m.id !in visited) continue
             val isActive = active == m.id
-            val isFoldFrom = folding && foldFrom == m.id
-            val isFoldIn = folding && isActive
+            val isSwitchFrom = switching && switchFrom == m.id
+            val isSwitchIn = switching && isActive
             Box(Modifier.fillMaxSize()
-                .zIndex(when { isActive -> 3f; isFoldFrom -> 2f; else -> 1f })
+                .zIndex(when { isActive -> 3f; isSwitchFrom -> 2f; else -> 1f })
                 .offset {
                     val x = when {
-                        isFoldFrom || isFoldIn -> 0f
+                        isSwitchFrom || isSwitchIn -> 0f
                         isActive -> dragX
                         else -> widthPx
                     }
@@ -308,26 +307,28 @@ fun HubApp() {
                 }
                 .graphicsLayer {
                     when {
-                        isFoldFrom || isFoldIn -> {
-                            val p = foldProgress.value.coerceIn(0f, 1f)
-                            // 前半程旧屏折走、后半程新屏展开，各自归一化 0→1
-                            val half = if (isFoldFrom) (p * 2f).coerceIn(0f, 1f)
-                                       else ((p - 0.5f) * 2f).coerceIn(0f, 1f)
-                            transformOrigin = TransformOrigin.Center // 中央竖直铰链
-                            cameraDistance = widthPx * 2.2f // 透视：近边放大、远边缩小
-                            rotationY = if (isFoldFrom) -82f * half else 82f * (1f - half)
-                            val s = if (isFoldFrom) 1f - 0.05f * half else 0.95f + 0.05f * half
-                            scaleX = s; scaleY = s
-                            translationX = if (isFoldFrom) -widthPx * 0.04f * half
-                                           else widthPx * 0.04f * (1f - half)
-                            // 变暗并入本层 alpha（透出深色根背景即变暗），
-                            // 不再叠全屏黑色遮罩层；中点互换可见性，
-                            // 隐藏半程留 0.01 保预合成纹理常驻（肉眼不可见）
-                            alpha = when {
-                                isFoldFrom && p < 0.5f -> 1f - 0.55f * half
-                                isFoldIn && p >= 0.5f -> 0.45f + 0.55f * half
-                                else -> 0.01f
-                            }
+                        isSwitchFrom || isSwitchIn -> {
+                            val p = switchProgress.value.coerceIn(0f, 1f)
+                            val arc = sin(p * Math.PI.toFloat()) // 0→1→0 弧线权重
+                            // 接缝为共同转轴：旧屏绕右边缘、新屏绕左边缘；
+                            // translationX 使接缝两屏同 x（屏宽×(1-p)），
+                            // 滑动中严丝合缝、无缝隙无重叠
+                            transformOrigin = if (isSwitchFrom) TransformOrigin(1f, 0.5f)
+                                              else TransformOrigin(0f, 0.5f)
+                            cameraDistance = widthPx * 2.8f // 轻透视：远边略缩
+                            rotationY = if (isSwitchFrom) -38f * p else 38f * (1f - p)
+                            translationX = if (isSwitchFrom) -widthPx * p
+                                           else widthPx * (1f - p)
+                            // 弧线轨迹：两屏同步上移再落回 + 中途略缩，
+                            // 同 Y 同 scale 保证接缝不错位
+                            translationY = -widthPx * 0.025f * arc
+                            val sc = 1f - 0.035f * arc
+                            scaleX = sc; scaleY = sc
+                            // 明暗交替并入本层 alpha（透出深色根背景即变暗），
+                            // 不叠全屏黑色遮罩层；两端屏外屏 alpha 不可见、
+                            // 定格前已回正，无跳变
+                            alpha = if (isSwitchFrom) 1f - 0.28f * p
+                                    else 0.72f + 0.28f * p
                             // 去阴影模糊、去圆角裁切：这两样在 rotationY
                             // 逐帧变化时逐帧重算，是 1.5.5 卡顿主因
                             shadowElevation = 0f
@@ -338,7 +339,7 @@ fun HubApp() {
                             // 展开中带圆角裁切，定格后圆角归零全屏
                             val p = openProgress.value
                             transformOrigin = TransformOrigin.Center
-                            rotationY = 0f; translationX = 0f; shadowElevation = 0f
+                            rotationY = 0f; translationX = 0f; translationY = 0f; shadowElevation = 0f
                             scaleX = 0.70f + 0.30f * p
                             scaleY = scaleX
                             alpha = p.coerceIn(0f, 1f)
@@ -347,9 +348,9 @@ fun HubApp() {
                         }
                         else -> {
                             // 全属性复位（graphicsLayer 未赋值属性保留旧值，
-                            // 折走旧屏的 -82° 不复位会残留到下次打开）；
+                            // 滑出旧屏的 -38°/位移不复位会残留到下次打开）；
                             // 停靠模块 alpha=0 跳过绘制，不参与每帧合成
-                            rotationY = 0f; translationX = 0f
+                            rotationY = 0f; translationX = 0f; translationY = 0f
                             scaleX = 1f; scaleY = 1f
                             shadowElevation = 0f; clip = false
                             alpha = if (isActive) 1f else 0f
@@ -368,8 +369,8 @@ fun HubApp() {
             }
         }
 
-        // 左边缘右滑回主页（跟手）；折叠切换中禁用边缘拖动与快捷条，防中途打断错位
-        if (active != null && !folding) {
+        // 左边缘右滑回主页（跟手）；转场中禁用边缘拖动与快捷条，防中途打断错位
+        if (active != null && !switching) {
             Box(Modifier.width(24.dp).fillMaxHeight().zIndex(4f)
                 .pointerInput(active) {
                     detectHorizontalDragGestures(
@@ -451,7 +452,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.5.6 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.5.7 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
