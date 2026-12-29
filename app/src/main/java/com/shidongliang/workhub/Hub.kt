@@ -30,6 +30,8 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.calculateTargetValue
 import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.Spring
@@ -157,23 +159,54 @@ fun HubApp() {
     var vwmsDiag by remember { mutableStateOf(prefs.getBoolean("vwms.diag.enabled", false)) }
     var hongxunDiag by remember { mutableStateOf(prefs.getBoolean("hongxun.diag.enabled", false)) }
     // 主页点击打开效果（1.5.2，1.5.4 放慢）：软件界面由小变大、中心放大展开（scale zoom）+淡入，
-    // 替代原卡片翻转；主页/快捷条玻璃效果保留。右滑返回/快捷条切换不走此动画。
+    // 替代原卡片翻转；主页/快捷条玻璃效果保留。右滑返回不走此动画，
+    // 快捷条切换走下面的 Foldy 折叠分屏效果（1.5.5）。
     var openingId by remember { mutableStateOf<Int?>(null) }
     val openProgress = remember { Animatable(0f) } // 预置 0，回主页时复位
     var openJob by remember { mutableStateOf<Job?>(null) }
+    // 右侧快捷条切换 Foldy 折叠分屏（1.5.5，替代被否掉的并排多屏滑动）：
+    // 旧软件绕屏幕中央竖直铰链折叠翻走（rotationY 0→-82° + cameraDistance
+    // 透视 + 黑色遮罩变暗 + 轻微缩小左移），折到侧面对准铰链时换新软件，
+    // 新软件从侧面折叠状态展开翻正（rotationY 82°→0、由暗转亮、放大回正），
+    // 同一翻转方向连续完成，全程约 0.65 秒。模块常驻不重建、登录态不变，
+    // 只是 graphicsLayer 变换。foldFrom=折走的旧模块，active=展开的新模块；
+    // folding 为假时 foldProgress 不参与变换（停在 1 也不影响），
+    // 下次切换先 snapTo(0) 再同步翻转 folding/active，避免闪一帧。
+    var foldFrom by remember { mutableStateOf<Int?>(null) }
+    var folding by remember { mutableStateOf(false) }
+    val foldProgress = remember { Animatable(0f) }
+    var foldJob by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
     var dragX by remember { mutableFloatStateOf(0f) }
     var scanRequest by remember { mutableStateOf<Int?>(null) } // 哪个模块请求扫码 0/3
     val widthPx = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
 
+    fun cancelFold() {
+        foldJob?.cancel(); foldJob = null; folding = false; foldFrom = null
+    }
     fun open(id: Int) {
-        // 快捷条切换等非主页入口：取消未完成的放大动画，直接全屏显示
+        // 右侧快捷条切换（1.5.5 Foldy 折叠）：旧软件绕竖直铰链折叠翻走、
+        // 新软件折叠展开翻正，约 0.65 秒。折叠中忽略重复切换
+        // （快捷条此时也隐藏），防连点错位。
+        val from = active
+        if (folding || from == id) return
         openJob?.cancel(); openJob = null; openingId = null
         scope.launch { openProgress.snapTo(0f) }
-        visited = visited + id; active = id; dragX = 0f
+        visited = visited + id // 目标模块先常驻组合，展开时不重建、登录态不变
+        dragX = 0f
+        if (from == null) { active = id; return }
+        foldJob = scope.launch {
+            foldProgress.snapTo(0f)
+            // 同步翻转（中间无挂起）：一帧内旧屏正对、新屏侧面隐藏，无闪屏
+            foldFrom = from; active = id; folding = true
+            foldProgress.animateTo(1f,
+                tween(durationMillis = 650, easing = CubicBezierEasing(0.4f, 0f, 0.2f, 1f)))
+            folding = false; foldFrom = null; foldJob = null
+        }
     }
     fun openWithZoom(id: Int) {
         if (openingId != null || active != null) return
+        cancelFold()
         openingId = id
         visited = visited + id; active = id; dragX = 0f
         openJob = scope.launch {
@@ -186,6 +219,7 @@ fun HubApp() {
         }
     }
     fun goHome() {
+        cancelFold()
         openJob?.cancel(); openJob = null; openingId = null
         scope.launch { openProgress.snapTo(0f) }
         active = null; dragX = 0f
@@ -218,24 +252,62 @@ fun HubApp() {
             },
             onToggleLock = { locked = !locked; prefs.edit().putBoolean("locked", locked).apply() })
 
-        // 模块层：访问过的常驻不刷新，当前模块全屏，其余移出屏幕外
+        // 折叠切换时的深色衬底：旧屏折走/新屏展开时两侧露出深色，
+        // 衬托折叠面并加深变暗感（主页在它下面，不透出主页内容）
+        if (folding) Box(Modifier.fillMaxSize().zIndex(1.5f).background(Color(0xFF0B0F1A)))
+
+        // 模块层：访问过的常驻不刷新，当前模块全屏，其余移出屏幕外（右侧停靠）。
+        // 快捷切换折叠中：旧、新两屏都在原位绕中央竖直铰链翻转——
+        // 前半程旧屏 rotationY 0→-82° 折走变暗，后半程新屏 82°→0 展开翻正
+        // 由暗转亮；中点两屏都侧面对准铰链（近乎一条线）时互换可见性。
+        // 进度只在 graphicsLayer lambda 里读，只走绘制阶段不逐帧重组，翻转流畅。
         for (m in HUB_MODULES) {
             if (m.id !in visited) continue
             val isActive = active == m.id
+            val isFoldFrom = folding && foldFrom == m.id
+            val isFoldIn = folding && isActive
             Box(Modifier.fillMaxSize()
-                .zIndex(if (isActive) 2f else 1f)
-                .offset { IntOffset(if (isActive) dragX.roundToInt() else widthPx.roundToInt(), 0) }
+                .zIndex(when { isActive -> 3f; isFoldFrom -> 2f; else -> 1f })
+                .offset {
+                    val x = when {
+                        isFoldFrom || isFoldIn -> 0f
+                        isActive -> dragX
+                        else -> widthPx
+                    }
+                    IntOffset(x.roundToInt(), 0)
+                }
                 .graphicsLayer {
-                    if (isActive && openingId == m.id) {
-                        // 中心放大展开：0.70 -> 1.0（弹簧可轻微过冲后定格），同步淡入；
-                        // 展开中带圆角裁切，定格后圆角归零全屏
-                        val p = openProgress.value
-                        transformOrigin = TransformOrigin.Center
-                        scaleX = 0.70f + 0.30f * p
-                        scaleY = scaleX
-                        alpha = p.coerceIn(0f, 1f)
-                        shape = RoundedCornerShape((28f * (1f - p.coerceIn(0f, 1f))).dp)
-                        clip = true
+                    when {
+                        isFoldFrom || isFoldIn -> {
+                            val p = foldProgress.value.coerceIn(0f, 1f)
+                            // 前半程旧屏折走、后半程新屏展开，各自归一化 0→1
+                            val half = if (isFoldFrom) (p * 2f).coerceIn(0f, 1f)
+                                       else ((p - 0.5f) * 2f).coerceIn(0f, 1f)
+                            transformOrigin = TransformOrigin.Center // 中央竖直铰链
+                            cameraDistance = widthPx * 2.2f // 透视：近边放大、远边缩小
+                            rotationY = if (isFoldFrom) -82f * half else 82f * (1f - half)
+                            val s = if (isFoldFrom) 1f - 0.05f * half else 0.95f + 0.05f * half
+                            scaleX = s; scaleY = s
+                            translationX = if (isFoldFrom) -widthPx * 0.04f * half
+                                           else widthPx * 0.04f * (1f - half)
+                            // 中点互换：旧屏折到侧面后隐藏，新屏侧面起才显示
+                            alpha = if (isFoldFrom) (if (p < 0.5f) 1f else 0f)
+                                    else (if (p < 0.5f) 0f else 1f)
+                            shape = RoundedCornerShape(18.dp)
+                            clip = true
+                            shadowElevation = 24f * density
+                        }
+                        isActive && openingId == m.id -> {
+                            // 中心放大展开：0.70 -> 1.0（弹簧可轻微过冲后定格），同步淡入；
+                            // 展开中带圆角裁切，定格后圆角归零全屏
+                            val p = openProgress.value
+                            transformOrigin = TransformOrigin.Center
+                            scaleX = 0.70f + 0.30f * p
+                            scaleY = scaleX
+                            alpha = p.coerceIn(0f, 1f)
+                            shape = RoundedCornerShape((28f * (1f - p.coerceIn(0f, 1f))).dp)
+                            clip = true
+                        }
                     }
                 }
                 .background(Color.White)) {
@@ -247,11 +319,20 @@ fun HubApp() {
                     3 -> HongXunModule(active = isActive, diagEnabled = hongxunDiag, scanSignal = scanRequest == 3,
                         onScanHandled = { if (scanRequest == 3) scanRequest = null })
                 }
+                // 折叠变暗遮罩：旧屏越折越暗、新屏展开由暗转亮；
+                // alpha 在 graphicsLayer 里读进度，不逐帧重组；不参与触摸
+                if (isFoldFrom || isFoldIn) {
+                    Box(Modifier.fillMaxSize().graphicsLayer {
+                        val p = foldProgress.value.coerceIn(0f, 1f)
+                        alpha = if (isFoldFrom) 0.55f * (p * 2f).coerceIn(0f, 1f)
+                                else 0.55f * (1f - ((p - 0.5f) * 2f).coerceIn(0f, 1f))
+                    }.background(Color.Black))
+                }
             }
         }
 
-        // 左边缘右滑回主页（跟手）
-        if (active != null) {
+        // 左边缘右滑回主页（跟手）；折叠切换中禁用边缘拖动与快捷条，防中途打断错位
+        if (active != null && !folding) {
             Box(Modifier.width(24.dp).fillMaxHeight().zIndex(4f)
                 .pointerInput(active) {
                     detectHorizontalDragGestures(
@@ -333,7 +414,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.5.4 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.5.5 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
