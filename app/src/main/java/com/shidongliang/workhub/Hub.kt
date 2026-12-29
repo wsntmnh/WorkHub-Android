@@ -1,9 +1,6 @@
 package com.shidongliang.workhub
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
@@ -13,21 +10,7 @@ import android.os.VibratorManager
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
-import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
@@ -55,7 +38,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.RectangleShape
@@ -68,24 +50,16 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
-import androidx.core.content.ContextCompat
-import com.google.mlkit.vision.barcode.BarcodeScanning
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.security.KeyStore
-import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -253,10 +227,12 @@ fun HubApp() {
     fun openWithZoom(id: Int) {
         if (openingId != null || active != null) return
         cancelSwitch()
-        openingId = id
-        visited = visited + id; active = id; dragX = 0f
+        openingId = id // 先占位防重复点按，起始帧就绪后再切入（同步 iOS 先置小而透明再展开）
         openJob = scope.launch {
+            // 先把进度复位到 0 再挂模块，避免首帧带着上次的进度 1 全屏闪现后
+            // 又缩回去（残影来源之一）；模块首帧即 scale 0.70/alpha 0 真实渲染
             openProgress.snapTo(0f)
+            visited = visited + id; active = id; dragX = 0f
             // 弹簧展开（1.5.4 放慢，解决太快看不出）：旧 stiffness 400 约 0.23 秒就定格；
             // 改 stiffness 55 + damping 0.88，约 0.65 秒平滑定格（微过冲），alpha 同步淡入
             openProgress.animateTo(1f,
@@ -286,7 +262,17 @@ fun HubApp() {
         // 主页（常驻底层）；转场中 alpha=0 保组合、跳过绘制：渐变+卡片
         // 阴影不参与转场帧，落定时也不用在定格帧重建重绘（1.5.7 不组合
         // 的处置/重建成本正落在起止帧）。alpha 只在绘制阶段读。
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (switching) 0f else 1f }) {
+        // 打开展开中主页随进度淡出（1.5.9）：展开层半透明时主页卡片阴影
+        // 不再透过软件层/从四周露出来形成阴影残留，只剩浅色根背景衬托；
+        // 进度只在 graphicsLayer lambda 绘制阶段读，不逐帧重组
+        Box(Modifier.fillMaxSize().graphicsLayer {
+            alpha = when {
+                switching -> 0f
+                openingId != null && active != null ->
+                    1f - openProgress.value.coerceIn(0f, 1f)
+                else -> 1f
+            }
+        }) {
         HomeScreen(order, locked,
             vwmsDiag, hongxunDiag,
             onVwmsDiag = { vwmsDiag = it; prefs.edit().putBoolean("vwms.diag.enabled", it).apply() },
@@ -335,8 +321,7 @@ fun HubApp() {
                             // 变暗，新卡从右滑入放大叠上（不透明盖住旧卡）；
                             // 中途两卡约 0.93 大小左右错开，圆角+深色背景
                             // 露出叠放层次。只改图层变换属性，纹理已预合成。
-                            transformOrigin = TransformOrigin.Center
-                            rotationY = 0f; translationY = 0f
+                            translationY = 0f
                             shape = cardShape; clip = true
                             shadowElevation = 0f // 无阴影模糊，深度靠缩放/错位/变暗
                             if (isSwitchFrom) {
@@ -352,23 +337,24 @@ fun HubApp() {
                             }
                         }
                         isActive && openingId == m.id -> {
-                            // 中心放大展开：0.70 -> 1.0（弹簧可轻微过冲后定格），同步淡入；
-                            // 展开中带圆角裁切，定格后圆角归零全屏
+                            // 中心放大展开（同步 iOS）：只做 scale 0.70->1.0
+                            // +淡入合成变换，无圆角裁切、无阴影（1.5.9 删旧
+                            // 28dp 圆角：圆角处露出主页卡片阴影/深色底，
+                            // 像软件四周一圈阴影黑边，首次打开最明显）
                             val p = openProgress.value
-                            transformOrigin = TransformOrigin.Center
-                            rotationY = 0f; translationX = 0f; translationY = 0f; shadowElevation = 0f
+                            translationX = 0f; translationY = 0f; shadowElevation = 0f
                             scaleX = 0.70f + 0.30f * p
                             scaleY = scaleX
                             alpha = p.coerceIn(0f, 1f)
-                            shape = RoundedCornerShape((28f * (1f - p.coerceIn(0f, 1f))).dp)
-                            clip = true
+                            shape = RectangleShape
+                            clip = false
                         }
                         else -> {
                             // 全属性复位（graphicsLayer 未赋值属性保留旧值，
                             // 退后旧卡的缩放/位移/圆角不复位会残留到下次打开）；
                             // 停靠模块 alpha=0 跳过绘制，不参与每帧合成；
                             // 预合成目标屏 alpha=1 真绘制（被当前屏遮住）
-                            rotationY = 0f; translationX = 0f; translationY = 0f
+                            translationX = 0f; translationY = 0f
                             scaleX = 1f; scaleY = 1f
                             shape = RectangleShape
                             shadowElevation = 0f; clip = false
@@ -439,15 +425,19 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
         Spacer(Modifier.height(24.dp))
         for (id in order) {
             val m = HUB_MODULES[id]
+            // 卡片阴影同步 iOS（半径 6、透明度 0.12，1.5.9）：旧 14dp/0.16
+            // 太重，打开软件展开时透过半透明层成片阴影；Card 默认 elevation
+            // 的第二层阴影也关掉，只留这一层轻阴影，玻璃边框保留
             Card(Modifier.fillMaxWidth().padding(vertical = 7.dp)
-                .shadow(14.dp, RoundedCornerShape(20.dp),
-                    ambientColor = m.color.copy(alpha = 0.16f), spotColor = m.color.copy(alpha = 0.16f))
+                .shadow(6.dp, RoundedCornerShape(20.dp),
+                    ambientColor = m.color.copy(alpha = 0.12f), spotColor = m.color.copy(alpha = 0.12f))
                 .border(1.2.dp,
                     Brush.linearGradient(listOf(Color.White.copy(alpha = 0.95f),
                         m.color.copy(alpha = 0.35f), Color.White.copy(alpha = 0.25f))),
                     RoundedCornerShape(20.dp))
                 .clickable { onOpen(id) },
                 shape = RoundedCornerShape(20.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                 colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.55f))) {
                 Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(54.dp).clip(RoundedCornerShape(15.dp))
@@ -471,7 +461,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.5.8 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.5.9 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
