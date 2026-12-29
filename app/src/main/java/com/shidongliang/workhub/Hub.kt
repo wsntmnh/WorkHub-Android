@@ -30,6 +30,8 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.calculateTargetValue
+import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
@@ -41,7 +43,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.rememberSplineBasedDecay
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -415,7 +416,7 @@ private fun SideSwitcher(active: Int, onScan: () -> Unit, onSwitch: (Int) -> Uni
             .coerceAtLeast(0f)
     // pointerInput(Unit) 只建一次手势检测，界限经 State 读取，展开/收起后自动用新界限
     val maxOffsetState = rememberUpdatedState(boundFor(expanded))
-    val decaySpec = rememberSplineBasedDecay<Float>()
+    val decaySpec = remember { exponentialDecay<Float>() }
     var expandTick by remember { mutableIntStateOf(0) } // 拖动时重置 3 秒自动收起计时
 
     /** 越界橡皮筋：界内 1:1，界外只跟随 35% 且封顶，松手弹簧拉回，不硬停不瞬移。 */
