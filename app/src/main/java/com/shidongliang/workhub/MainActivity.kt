@@ -767,7 +767,10 @@ fun ScanScreen(
                 }
             }
             // 框外玻璃 + 取景框 + 扫描线
-            ScanOverlay(settings.scanGlassTransparency, scanFlash, running = !scanningPaused && previewPhoto == null)
+            // 扫描线动画只在扫码模块真在前台时跑（1.5.10）：旧版模块停靠
+            // alpha=0/回主页后仍每 33ms 写状态唤醒主线程，与切换动画抢帧
+            ScanOverlay(settings.scanGlassTransparency, scanFlash,
+                running = active && !scanningPaused && previewPhoto == null)
             // 点按对焦 + 双指变焦
             Box(Modifier.fillMaxSize().pointerInput(Unit) {
                 detectTapGestures { offset ->
