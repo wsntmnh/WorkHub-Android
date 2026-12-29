@@ -156,7 +156,7 @@ fun HubApp() {
     // 检测提示开关（同步 iOS 1.7.26）：默认关闭，独立持久化，主页设置里改
     var vwmsDiag by remember { mutableStateOf(prefs.getBoolean("vwms.diag.enabled", false)) }
     var hongxunDiag by remember { mutableStateOf(prefs.getBoolean("hongxun.diag.enabled", false)) }
-    // 主页点击打开效果（1.5.2）：软件界面由小变大、中心放大展开（scale zoom）+淡入，
+    // 主页点击打开效果（1.5.2，1.5.4 放慢）：软件界面由小变大、中心放大展开（scale zoom）+淡入，
     // 替代原卡片翻转；主页/快捷条玻璃效果保留。右滑返回/快捷条切换不走此动画。
     var openingId by remember { mutableStateOf<Int?>(null) }
     val openProgress = remember { Animatable(0f) } // 预置 0，回主页时复位
@@ -178,9 +178,10 @@ fun HubApp() {
         visited = visited + id; active = id; dragX = 0f
         openJob = scope.launch {
             openProgress.snapTo(0f)
-            // 弹簧展开：scale 从小到大带轻微回弹定格，alpha 同步淡入（见模块层 graphicsLayer）
+            // 弹簧展开（1.5.4 放慢，解决太快看不出）：旧 stiffness 400 约 0.23 秒就定格；
+            // 改 stiffness 55 + damping 0.88，约 0.65 秒平滑定格（微过冲），alpha 同步淡入
             openProgress.animateTo(1f,
-                spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))
+                spring(dampingRatio = 0.88f, stiffness = 55f))
             openingId = null; openJob = null
         }
     }
@@ -226,11 +227,11 @@ fun HubApp() {
                 .offset { IntOffset(if (isActive) dragX.roundToInt() else widthPx.roundToInt(), 0) }
                 .graphicsLayer {
                     if (isActive && openingId == m.id) {
-                        // 中心放大展开：0.72 -> 1.0（弹簧可轻微过冲后定格），同步淡入；
+                        // 中心放大展开：0.70 -> 1.0（弹簧可轻微过冲后定格），同步淡入；
                         // 展开中带圆角裁切，定格后圆角归零全屏
                         val p = openProgress.value
                         transformOrigin = TransformOrigin.Center
-                        scaleX = 0.72f + 0.28f * p
+                        scaleX = 0.70f + 0.30f * p
                         scaleY = scaleX
                         alpha = p.coerceIn(0f, 1f)
                         shape = RoundedCornerShape((28f * (1f - p.coerceIn(0f, 1f))).dp)
@@ -332,7 +333,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.5.3 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.5.4 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
