@@ -2,7 +2,6 @@ package com.shidongliang.workhub
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Bitmap
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -12,10 +11,8 @@ import android.view.View
 import android.webkit.WebView
 import android.widget.Toast
 import android.webkit.WebViewClient
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -30,7 +27,6 @@ import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Date
-import java.util.Locale
 
 // 网页模块：上汽仓储 / 鸿讯物流 / 荣威预调表。只做网页容器 + 原生扫码填值，
 // 不调用任何接口；账号密码 Ws 自己输入，登录成功后存本机加密存储自动登录。
@@ -551,6 +547,9 @@ object WebFreeze {
 @SuppressLint("SetJavaScriptEnabled")
 fun makeWebView(context: Context, desktopUa: Boolean = false): WebView {
     val wv = WebView(context)
+    // 首帧白底（1.5.9）：网页没画出来前 WebView 硬件层可能先出一帧黑，
+    // 首次打开软件时展开层里就是一整块黑影；垫白底与页面/模块白底一致
+    wv.setBackgroundColor(android.graphics.Color.WHITE)
     WebFreeze.register(wv)
     wv.settings.apply {
         javaScriptEnabled = true
