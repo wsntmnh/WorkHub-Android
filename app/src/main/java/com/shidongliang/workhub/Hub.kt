@@ -31,6 +31,7 @@ import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.splineBasedDecay
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -39,8 +40,8 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -55,8 +56,11 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -82,6 +86,7 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 // 仓储工作台安卓版 1.0.1：对齐 iOS 1.6.6 四合一形态。
@@ -326,7 +331,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.5.2 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.5.3 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
@@ -364,67 +369,174 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
     }
 }
 
+/** 快捷条一次拖动的会话数据（普通对象、非 Compose State）：
+ *  拖动每帧只改这里 + Animatable，不写 State、不写 SharedPreferences，
+ *  不触发重组，拖动才跟手。 */
+private class SideDragSession {
+    var initialized = false
+    var startFingerY = 0f
+    var startOffsetY = 0f
+    // 拖动超阈值后置位，松手触发的点击被吞掉并消费此标记；
+    // 若拖动始于条身空白处没有点击跟随，标记在松手 800ms 后自动失效，不吞下一次轻点
+    var suppressClick = false
+    var suppressUntilMs = 0L
+    var settleJob: Job? = null
+    var snapJob: Job? = null
+}
+
 /** 右侧玻璃快捷条：蓝色小把手展开，扫码+另外三个软件，3 秒自动收起，可上下拖动。
- *  防误打开：快捷条跟随手指移动，按钮相对手指不动，系统点击判定不会因拖动取消，
- *  松手会误启动。故拖动距离超阈值（12dp）时标记取消本次点击，松手不启动；
- *  正常轻点（未超阈值）照常启动。把手同理：拖动只移位不展开，轻点才展开。 */
+ *  拖动按成熟方案重写（1.5.3，旧版不顺滑根因：拖动中无界可拖出屏、松手硬 clamp
+ *  到固定 ±600px 瞬移回弹、无惯性无弹簧、未 consume 变化、每帧写 State）：
+ *  Animatable<Float> 存 Y 偏移，Modifier.offset lambda 读取只走布局阶段不重组；
+ *  detectDragGestures onDrag 中 snapTo 1:1 跟随手指并 consume；越界橡皮筋阻尼；
+ *  松手 VelocityTracker 取速度，animateDecay 惯性滑行，越界则 spring 吸附回
+ *  合法范围（按屏幕高/条高算，条身完整留在屏内）；新拖动 snapTo 打断进行中动画。
+ *  防误打开：拖动距离超阈值（12dp）标记取消本次点击，松手不启动扫码/不切换/
+ *  把手不展开；正常轻点（未超阈值）照常。 */
 @Composable
 private fun SideSwitcher(active: Int, onScan: () -> Unit, onSwitch: (Int) -> Unit) {
     var expanded by remember(active) { mutableStateOf(false) }
-    var offsetY by remember { mutableFloatStateOf(0f) }
-    var dragY by remember { mutableFloatStateOf(0f) }
-    // 拖动超阈值后置位，松手触发的点击被吞掉并消费此标记；
-    // 若拖动始于条身空白处没有点击跟随，标记在松手 800ms 后自动失效，不吞下一次轻点
-    var dragSuppressClick by remember { mutableStateOf(false) }
-    var suppressUntilMs by remember { mutableLongStateOf(0L) }
-    val dragCancelThresholdPx = with(LocalDensity.current) { 12.dp.toPx() }
+    val scope = rememberCoroutineScope()
+    val offsetAnim = remember { Animatable(0f) }
+    val session = remember { SideDragSession() }
+    val velocityTracker = remember { VelocityTracker() }
+    val density = LocalDensity.current
+    val screenHeightPx = with(density) { LocalConfiguration.current.screenHeightDp.dp.toPx() }
+    val itemCount = (if (active == 0 || active == 3) 1 else 0) + 3
+    // 展开条高估算：上下 padding 14dp×2 + 每项约 62dp（46 图标+文字）+ 项间 14dp
+    val expandedHeightPx = with(density) { (28 + itemCount * 62 + (itemCount - 1) * 14).dp.toPx() }
+    val handleHeightPx = with(density) { 68.dp.toPx() }
+    val marginPx = with(density) { 12.dp.toPx() }
+    val maxOvershootPx = with(density) { 72.dp.toPx() }
+    val dragCancelThresholdPx = with(density) { 12.dp.toPx() }
+    // 合法范围：居中基准上下各能移多少，条身完整留在屏内（留 12dp 边距）
+    fun boundFor(isExpanded: Boolean): Float =
+        ((screenHeightPx - if (isExpanded) expandedHeightPx else handleHeightPx) / 2f - marginPx)
+            .coerceAtLeast(0f)
+    // pointerInput(Unit) 只建一次手势检测，界限经 State 读取，展开/收起后自动用新界限
+    val maxOffsetState = rememberUpdatedState(boundFor(expanded))
+    val decaySpec = remember(density) { splineBasedDecay<Float>(density) }
     var expandTick by remember { mutableIntStateOf(0) } // 拖动时重置 3 秒自动收起计时
-    fun onBarDragStart() { dragSuppressClick = false; expandTick++ }
-    fun onBarDrag(amount: Float) {
-        dragY += amount
-        if (kotlin.math.abs(dragY) > dragCancelThresholdPx) {
-            dragSuppressClick = true
-            // 拖动中（包括拖住不动）一直有效，直到松手后的点击被消费
-            suppressUntilMs = System.currentTimeMillis() + 60_000L
+
+    /** 越界橡皮筋：界内 1:1，界外只跟随 35% 且封顶，松手弹簧拉回，不硬停不瞬移。 */
+    fun rubberBand(raw: Float, bound: Float): Float {
+        if (raw in -bound..bound) return raw
+        val sign = if (raw > 0f) 1f else -1f
+        val excess = abs(raw) - bound
+        return sign * (bound + (excess * 0.35f).coerceAtMost(maxOvershootPx))
+    }
+
+    /** 松手落定：惯性目标在界内走 animateDecay 自然减速；
+     *  已越界或惯性将越界则 spring 带初速度吸附回界内，不硬 clamp 跳变。 */
+    fun settle(velocityY: Float) {
+        val bound = maxOffsetState.value
+        val current = offsetAnim.value
+        session.settleJob?.cancel()
+        session.settleJob = scope.launch {
+            val decayTarget = decaySpec.calculateTargetValue(current, velocityY)
+            if (current in -bound..bound && decayTarget in -bound..bound) {
+                if (abs(velocityY) > 1f) offsetAnim.animateDecay(velocityY, decaySpec)
+            } else {
+                offsetAnim.animateTo(decayTarget.coerceIn(-bound, bound),
+                    spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+                    initialVelocity = velocityY)
+            }
         }
     }
+
+    fun onBarDragStart() {
+        session.suppressClick = false
+        session.initialized = false
+        velocityTracker.resetTracking()
+        // 新拖动打断进行中的惯性/吸附动画，snapTo 停在当前位再跟手
+        session.settleJob?.cancel(); session.settleJob = null
+        val current = offsetAnim.value
+        session.snapJob?.cancel()
+        session.snapJob = scope.launch { offsetAnim.snapTo(current) }
+        expandTick++
+    }
+
+    fun onBarDrag(change: PointerInputChange) {
+        change.consume()
+        // 手指绝对 Y = 局部 Y + 当前偏移：条身跟随移动时局部坐标基本不变，
+        // 直接累加局部增量会与自身位移互相抵消造成滞后/抖动，必须换算到父坐标。
+        val fingerY = change.position.y + offsetAnim.value
+        if (!session.initialized) {
+            session.initialized = true
+            session.startFingerY = fingerY
+            session.startOffsetY = offsetAnim.value
+        }
+        velocityTracker.addPosition(change.uptimeMillis, Offset(0f, fingerY))
+        val totalDrag = fingerY - session.startFingerY
+        if (!session.suppressClick && abs(totalDrag) > dragCancelThresholdPx) {
+            session.suppressClick = true
+            // 拖动中（包括拖住不动）一直有效，直到松手后的点击被消费；只写一次
+            session.suppressUntilMs = System.currentTimeMillis() + 60_000L
+        }
+        // 绝对目标值而非增量累加：取消未执行的上一帧 snap 不丢位移，最新帧为准 1:1 跟手
+        val target = rubberBand(session.startOffsetY + totalDrag, maxOffsetState.value)
+        session.snapJob?.cancel()
+        session.snapJob = scope.launch { offsetAnim.snapTo(target) }
+    }
+
     fun onBarDragEnd() {
-        offsetY = (offsetY + dragY).coerceIn(-600f, 600f); dragY = 0f; expandTick++
+        expandTick++
         // 点击若还没触发，只给它 800ms 窗口被吞；已被消费则不再续期
-        if (dragSuppressClick) suppressUntilMs = System.currentTimeMillis() + 800L
+        if (session.suppressClick) session.suppressUntilMs = System.currentTimeMillis() + 800L
+        val velocityY = try { velocityTracker.calculateVelocity().y } catch (e: Exception) { 0f }
+        settle(velocityY)
     }
+
     fun onBarDragCancel() {
-        dragY = 0f
-        if (dragSuppressClick) suppressUntilMs = System.currentTimeMillis() + 800L
+        if (session.suppressClick) session.suppressUntilMs = System.currentTimeMillis() + 800L
+        settle(0f)
     }
+
     /** 轻点才执行；拖动超阈值后的松手点击直接吞掉。 */
     fun guardedClick(action: () -> Unit) {
-        if (dragSuppressClick && System.currentTimeMillis() < suppressUntilMs) {
-            dragSuppressClick = false
+        if (session.suppressClick && System.currentTimeMillis() < session.suppressUntilMs) {
+            session.suppressClick = false
             return
         }
-        dragSuppressClick = false
+        session.suppressClick = false
         action()
     }
+
     LaunchedEffect(expanded, expandTick) { if (expanded) { delay(3000); expanded = false } }
+    // 把手拖到极端位置再展开，展开条比把手高可能出屏：spring 吸附回展开合法范围
+    LaunchedEffect(expanded) {
+        if (expanded) {
+            val bound = boundFor(true)
+            if (offsetAnim.value !in -bound..bound) {
+                session.settleJob?.cancel()
+                session.settleJob = scope.launch {
+                    offsetAnim.animateTo(offsetAnim.value.coerceIn(-bound, bound),
+                        spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))
+                }
+            }
+        }
+    }
+
+    val barDragModifier = Modifier.pointerInput(Unit) {
+        detectDragGestures(
+            onDragStart = { onBarDragStart() },
+            onDragEnd = { onBarDragEnd() },
+            onDragCancel = { onBarDragCancel() }
+        ) { change, _ -> onBarDrag(change) }
+    }
+
     Box(Modifier.fillMaxSize().zIndex(5f), contentAlignment = Alignment.CenterEnd) {
         AnimatedVisibility(expanded,
             enter = slideInHorizontally { it } + fadeIn(),
             exit = slideOutHorizontally { it } + fadeOut()) {
             Column(
-                Modifier.offset { IntOffset(0, (offsetY + dragY).roundToInt()) }
+                Modifier.offset { IntOffset(0, offsetAnim.value.roundToInt()) }
                     .width(76.dp)
                     .clip(RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp))
                     .background(Brush.linearGradient(listOf(Color.White.copy(alpha = 0.72f), Color.White.copy(alpha = 0.45f))))
                     .border(1.dp, Brush.linearGradient(listOf(Color.White.copy(alpha = 0.9f), Color.White.copy(alpha = 0.3f))),
                         RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp))
-                    .pointerInput(Unit) {
-                        detectVerticalDragGestures(
-                            onDragStart = { onBarDragStart() },
-                            onDragEnd = { onBarDragEnd() },
-                            onDragCancel = { onBarDragCancel() }
-                        ) { _, amount -> onBarDrag(amount) }
-                    }
+                    .then(barDragModifier)
                     .padding(vertical = 14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -441,17 +553,11 @@ private fun SideSwitcher(active: Int, onScan: () -> Unit, onSwitch: (Int) -> Uni
             }
         }
         if (!expanded) {
-            Box(Modifier.offset { IntOffset(0, (offsetY + dragY).roundToInt()) }
+            Box(Modifier.offset { IntOffset(0, offsetAnim.value.roundToInt()) }
                 .width(20.dp).height(68.dp)
                 .clip(RoundedCornerShape(topStart = 10.dp, bottomStart = 10.dp))
                 .background(Brush.linearGradient(listOf(Color(0xFF2563EB), Color(0xFF1D4ED8))))
-                .pointerInput(Unit) {
-                    detectVerticalDragGestures(
-                        onDragStart = { onBarDragStart() },
-                        onDragEnd = { onBarDragEnd() },
-                        onDragCancel = { onBarDragCancel() }
-                    ) { _, amount -> onBarDrag(amount) }
-                }
+                .then(barDragModifier)
                 .clickable { guardedClick { expanded = true } },
                 contentAlignment = Alignment.Center) {
                 Icon(Icons.Filled.ChevronLeft, contentDescription = "快捷切换",
