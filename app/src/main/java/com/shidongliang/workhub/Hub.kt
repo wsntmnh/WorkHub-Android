@@ -150,9 +150,9 @@ fun HubApp() {
     // 后停靠，无跳变。全程 520ms，缓动 (0.3,0.05,0.2,1)：首帧动 0.9%、
     // 100ms 到 23%，按下即动，单帧最大位移约 8.1% 屏宽不猛冲，落定柔和
     // （旧 FastOutSlowIn 起步斜率 0，首帧只动 0.2% 像迟滞再猛冲）。
-    // 预合成 transform-only（流畅核心）：动画前先冻结全部网页（硬件层
-    // 纹理+停 JS 重绘），再把新屏整屏放到旧屏正下方（旧屏不透明白底
-    // 完全遮住，看不见）真绘制两帧，纹理预先光栅化/上传 GPU，然后才
+    // 预合成 transform-only（流畅核心，1.5.10 修正时序）：点击当帧先把
+    // 新屏整屏放到旧屏正下方（旧屏不透明白底完全遮住，看不见）真绘制，
+    // 纹理预先光栅化/上传 GPU，绘制完成之后才停网页 JS 定时器，然后
     // 开始动画——新屏此前停靠屏外 alpha=0 从未真绘制，不预合成就要在
     // 滑入首几帧现合成纹理掉帧。动画每帧只改已缓存纹理的
     // translation/scale/alpha 图层属性，不重绘网页、不逐帧重组（进度
@@ -170,55 +170,75 @@ fun HubApp() {
     val switchProgress = remember { Animatable(0f) }
     var switchJob by remember { mutableStateOf<Job?>(null) }
     val switchGen = remember { intArrayOf(0) } // 防旧转场 finally 解冻新转场
+    // 同步重入锁（1.5.10）：switching/prewarmId 要等协程跑起来才置位，
+    // 连点两个快捷项时协程还没跑、状态守卫拦不住，会 launch 两个转场
+    // 互相覆盖 switchJob/预热目标。普通布尔在点击当帧同步置位才拦得住。
+    val switchInFlight = remember { booleanArrayOf(false) }
     val scope = rememberCoroutineScope()
     var dragX by remember { mutableFloatStateOf(0f) }
     var scanRequest by remember { mutableStateOf<Int?>(null) } // 哪个模块请求扫码 0/3
     val widthPx = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
 
     fun cancelSwitch() {
-        switchGen[0]++
+        switchGen[0]++; switchInFlight[0] = false
         switchJob?.cancel(); switchJob = null; switching = false; switchFrom = null; prewarmId = null
-        WebFreeze.unfreeze()
+        WebFreeze.unfreeze() // 幂等：没冻结时是空操作，不再无谓触碰网页层
     }
     fun open(id: Int) {
         // 右侧快捷条切换多任务卡片叠放：旧卡缩小左滑退后、新卡从右
         // 滑入放大叠上，约 0.52 秒。
-        // 转场/预合成中忽略重复切换（快捷条此时也隐藏），防连点错位。
+        // 转场/预合成中忽略重复切换，防连点错位；同步锁在点击当帧置位，
+        // 不等协程（旧版协程跑起来前连点会 launch 两个转场互相覆盖）。
         val from = active
-        if (switching || prewarmId != null || from == id) return
-        openJob?.cancel(); openJob = null; openingId = null
-        scope.launch { openProgress.snapTo(0f) }
-        visited = visited + id // 目标模块先常驻组合，展开时不重建、登录态不变
-        dragX = 0f
+        if (switchInFlight[0] || switching || prewarmId != null || from == id) return
+        // 只在真有打开动画在跑时才取消/复位：旧版每次切换都无条件
+        // launch 一个 snapTo 协程+写一遍空状态，白白多一轮调度与重组。
+        if (openingId != null) {
+            openJob?.cancel(); openJob = null; openingId = null
+            if (openProgress.value != 0f) scope.launch { openProgress.snapTo(0f) }
+        }
+        if (id !in visited) visited = visited + id // 目标模块先常驻组合，展开时不重建、登录态不变
+        if (dragX != 0f) dragX = 0f
         if (from == null) { active = id; return }
+        switchInFlight[0] = true
         val gen = ++switchGen[0]
+        // 预合成目标在点击当帧同步置位（1.5.10）：点击这一帧本身就是
+        // 预热帧，新屏整屏放到旧屏正下方真绘制（旧屏不透明白底完全
+        // 遮住、无闪屏），纹理先光栅化/上传 GPU。旧版等协程排队跑起来
+        // 才置位，点击后先空等一帧才开始预热，像卡一下才动。
+        prewarmId = id
         switchJob = scope.launch {
             try {
-                switchProgress.snapTo(0f)
-                // 预合成：先冻结全部网页（硬件层纹理+停 JS 重绘），再把
-                // 新屏整屏放到旧屏正下方真绘制两帧（旧屏不透明白底完全
-                // 遮住、无闪屏），让新屏纹理在动画前完成光栅化/上传 GPU；
-                // 随后翻转叠放状态（p=0 时旧卡全屏、新卡缩小停在右侧
-                // 屏外）立即开始动画，首帧只变换
-                // 已缓存纹理，不再现合成纹理掉帧。
-                WebFreeze.freeze()
-                prewarmId = id
+                // 正常路径进度已在上次落定时复位为 0，不再 snap（snap 会
+                // 多占一帧调度）；只有被取消打断过才需要补复位。
+                if (switchProgress.value != 0f) switchProgress.snapTo(0f)
                 withFrameNanos { }
                 withFrameNanos { }
                 if (switchGen[0] != gen) return@launch // 已被取消/回主页接管，finally 不解冻（接管方已处理）
+                // 预热绘制完成之后才冻结网页（1.5.10 时序修正）：旧版先
+                // freeze（onPause+停定时器+切硬件层）再预热，被暂停的
+                // 网页根本不产生新栅格，预热白等两帧，动画首帧仍要现
+                // 合成纹理掉帧；切硬件层还会让全部网页层失效重栅格，
+                // 正落在点击帧。现 freeze 只停 JS 定时器（见 WebFreeze），
+                // 不触碰图层类型，预热纹理直接被动画变换。
+                WebFreeze.freeze()
                 prewarmId = null
                 switchFrom = from; active = id; switching = true
                 switchProgress.animateTo(1f,
                     tween(durationMillis = 520, easing = CubicBezierEasing(0.3f, 0.05f, 0.2f, 1f)))
                 // 落定分摊：先定格（新屏回正、旧屏停靠），等一帧后 finally
-                // 才解冻网页重绘，避免定格与解冻重绘挤在同一帧顿一下。
+                // 才解冻网页，避免定格与网页恢复挤在同一帧顿一下；进度在
+                // 定格后顺手复位 0（此时无读者，不触发重绘），下次切换
+                // 点击当帧就能预热，不用再 snap。
                 if (switchGen[0] == gen) {
                     switching = false; switchFrom = null
                     withFrameNanos { }
+                    if (switchProgress.value != 0f) switchProgress.snapTo(0f)
                 }
             } finally {
                 if (switchGen[0] == gen) {
                     switching = false; switchFrom = null; prewarmId = null; switchJob = null
+                    switchInFlight[0] = false
                     WebFreeze.unfreeze()
                 }
             }
@@ -243,7 +263,7 @@ fun HubApp() {
     fun goHome() {
         cancelSwitch()
         openJob?.cancel(); openJob = null; openingId = null
-        scope.launch { openProgress.snapTo(0f) }
+        if (openProgress.value != 0f) scope.launch { openProgress.snapTo(0f) }
         active = null; dragX = 0f
         try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 50)
             .startTone(ToneGenerator.TONE_PROP_BEEP, 80) } catch (e: Exception) { }
@@ -255,38 +275,55 @@ fun HubApp() {
         } catch (e: Exception) { }
     }
 
+    // 稳定回调（1.5.10 防重复重组）：旧版每次 Hub 状态变化（预热开始/
+    // 转场开始/落定等一串状态写）都新建 lambda 传给主页/模块/快捷条，
+    // lambda 引用不等使它们全部不可跳过，主页渐变+四卡阴影、三个网页
+    // 模块在转场起止帧被反复重组。remember 住同一引用后，参数没变的
+    // 子树直接跳过重组；闭包读的是状态委托本身，拿到的始终是当前值。
+    val onOpenStable = remember { { id: Int -> openWithZoom(id) } }
+    val onMoveStable = remember { { id: Int, dir: Int ->
+        val list = order.toMutableList(); val i = list.indexOf(id)
+        val j = i + dir
+        if (i >= 0 && j in list.indices) {
+            list[i] = list[j]; list[j] = id; order = list
+            prefs.edit().putString("order", list.joinToString(",")).apply()
+        }
+    } }
+    val onToggleLockStable = remember { { locked = !locked; prefs.edit().putBoolean("locked", locked).apply() } }
+    val onVwmsDiagStable = remember { { v: Boolean -> vwmsDiag = v; prefs.edit().putBoolean("vwms.diag.enabled", v).apply() } }
+    val onHongxunDiagStable = remember { { v: Boolean -> hongxunDiag = v; prefs.edit().putBoolean("hongxun.diag.enabled", v).apply() } }
+    val onVwmsScanHandled = remember { { if (scanRequest == 0) scanRequest = null } }
+    val onHongxunScanHandled = remember { { if (scanRequest == 3) scanRequest = null } }
+    val onSideScan = remember { { scanRequest = active } }
+    val onSideSwitch = remember { { id: Int -> open(id) } }
+
     BackHandler(enabled = active != null) { goHome() }
 
     // 转场中根背景直接深色衬托两屏明暗，不再叠一层全屏衬底（少一层 overdraw）
     Box(Modifier.fillMaxSize().background(if (switching) Color(0xFF0B0F1A) else Color(0xFFF4F6FB))) {
-        // 主页（常驻底层）；转场中 alpha=0 保组合、跳过绘制：渐变+卡片
-        // 阴影不参与转场帧，落定时也不用在定格帧重建重绘（1.5.7 不组合
-        // 的处置/重建成本正落在起止帧）。alpha 只在绘制阶段读。
-        // 打开展开中主页随进度淡出（1.5.9）：展开层半透明时主页卡片阴影
-        // 不再透过软件层/从四周露出来形成阴影残留，只剩浅色根背景衬托；
-        // 进度只在 graphicsLayer lambda 绘制阶段读，不逐帧重组
+        // 主页（常驻底层）；被软件全屏盖住时 alpha=0 保组合、跳过绘制
+        // （1.5.10 显隐修正）：旧版只在转场中 alpha=0，平时在不透明
+        // 软件层底下仍每帧绘制渐变+四卡阴影（整屏 overdraw），且落定帧
+        // alpha 0→1 主页整屏重绘正落在定格帧。现预热/转场/软件全屏时
+        // 都 alpha=0；只有真能看见时才画：主页本身、打开展开淡出
+        // （1.5.9）、左边缘右滑拖动露出主页时（dragX 在绘制阶段读，
+        // 拖动不触发重组）。
         Box(Modifier.fillMaxSize().graphicsLayer {
             alpha = when {
-                switching -> 0f
+                switching || prewarmId != null -> 0f
                 openingId != null && active != null ->
                     1f - openProgress.value.coerceIn(0f, 1f)
+                active != null && dragX == 0f -> 0f
                 else -> 1f
             }
         }) {
         HomeScreen(order, locked,
             vwmsDiag, hongxunDiag,
-            onVwmsDiag = { vwmsDiag = it; prefs.edit().putBoolean("vwms.diag.enabled", it).apply() },
-            onHongxunDiag = { hongxunDiag = it; prefs.edit().putBoolean("hongxun.diag.enabled", it).apply() },
-            onOpen = { openWithZoom(it) },
-            onMove = { id, dir ->
-                val list = order.toMutableList(); val i = list.indexOf(id)
-                val j = i + dir
-                if (i >= 0 && j in list.indices) {
-                    list[i] = list[j]; list[j] = id; order = list
-                    prefs.edit().putString("order", list.joinToString(",")).apply()
-                }
-            },
-            onToggleLock = { locked = !locked; prefs.edit().putBoolean("locked", locked).apply() })
+            onVwmsDiag = onVwmsDiagStable,
+            onHongxunDiag = onHongxunDiagStable,
+            onOpen = onOpenStable,
+            onMove = onMoveStable,
+            onToggleLock = onToggleLockStable)
         }
 
         // 模块层：访问过的常驻不刷新，当前模块全屏，其余移出屏幕外（右侧停靠，
@@ -365,16 +402,19 @@ fun HubApp() {
                 .background(Color.White)) {
                 when (m.id) {
                     0 -> VwmsModule(active = isActive, diagEnabled = vwmsDiag, scanSignal = scanRequest == 0,
-                        onScanHandled = { if (scanRequest == 0) scanRequest = null })
-                    1 -> ScannerApp(active = isActive)
+                        onScanHandled = onVwmsScanHandled)
+                    // 切换动画中先不恢复相机分析（1.5.10）：MLKit 逐帧分析
+                    // 与 520ms 转场抢主线程/算力，落定后 active 才变 true
+                    // 开始识别，预览画面滑动中照常显示，流程不变
+                    1 -> ScannerApp(active = isActive && !switching)
                     2 -> YuDiaoModule()
                     3 -> HongXunModule(active = isActive, diagEnabled = hongxunDiag, scanSignal = scanRequest == 3,
-                        onScanHandled = { if (scanRequest == 3) scanRequest = null })
+                        onScanHandled = onHongxunScanHandled)
                 }
             }
         }
 
-        // 左边缘右滑回主页（跟手）；预合成/转场中禁用边缘拖动与快捷条，防中途打断错位
+        // 左边缘右滑回主页（跟手）；预合成/转场中禁用边缘拖动，防中途打断错位
         if (active != null && !switching && prewarmId == null) {
             Box(Modifier.width(24.dp).fillMaxHeight().zIndex(4f)
                 .pointerInput(active) {
@@ -383,10 +423,31 @@ fun HubApp() {
                         onDragCancel = { dragX = 0f }
                     ) { _, amount -> dragX = (dragX + amount).coerceIn(0f, widthPx) }
                 })
-            // 放大展开动画期间先不显示快捷条，定格后再出现
-            if (openingId == null) SideSwitcher(active = active!!,
-                onScan = { scanRequest = active },
-                onSwitch = { open(it) })
+        }
+        // 快捷条常驻组合（1.5.10 显隐修正）：旧版预热/转场/打开展开中
+        // 直接不组合，落定帧才重新组合（AnimatedVisibility+手势+计时器
+        // 全部重建，拖动位置也重置回中间），重建成本正落在定格帧顿一下。
+        // 现只要在软件内就常驻，动画期间只在绘制阶段 alpha=0 跳过绘制
+        // （状态在 graphicsLayer lambda 里读，不触发快捷条重组），右侧
+        // 84dp 透明遮罩吞掉动画期间的点按，防隐形按钮被误触/动画重入；
+        // 落定时只是 alpha 回 1，无重建、无位置重置。
+        if (active != null) {
+            Box(Modifier.fillMaxSize().zIndex(5f).graphicsLayer {
+                alpha = if (switching || prewarmId != null || openingId != null) 0f else 1f
+            }) {
+                SideSwitcher(active = active!!,
+                    onScan = onSideScan,
+                    onSwitch = onSideSwitch)
+            }
+            if (switching || prewarmId != null || openingId != null) {
+                Box(Modifier.fillMaxSize().zIndex(6f), contentAlignment = Alignment.CenterEnd) {
+                    Box(Modifier.width(84.dp).fillMaxHeight().pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                        }
+                    })
+                }
+            }
         }
     }
 }
@@ -461,7 +522,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.5.9 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.5.10 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
@@ -632,9 +693,12 @@ private fun SideSwitcher(active: Int, onScan: () -> Unit, onSwitch: (Int) -> Uni
         action()
     }
 
-    LaunchedEffect(expanded, expandTick) { if (expanded) { delay(3000); expanded = false } }
-    // 把手拖到极端位置再展开，展开条比把手高可能出屏：spring 吸附回展开合法范围
-    LaunchedEffect(expanded) {
+    // 单个计时器（1.5.10）：旧版两个 LaunchedEffect(expanded) 并行，
+    // 展开时一个跑 3 秒收起、一个跑吸附回界，拖动 expandTick 还反复
+    // 重启收起计时。合并为一个 effect：展开先吸附回合法范围（把手拖
+    // 到极端位置再展开，展开条比把手高可能出屏），再计 3 秒自动收起；
+    // 拖动重置计时语义不变，同一时刻只有一个计时在跑。
+    LaunchedEffect(expanded, expandTick) {
         if (expanded) {
             val bound = boundFor(true)
             if (offsetAnim.value !in -bound..bound) {
@@ -644,6 +708,7 @@ private fun SideSwitcher(active: Int, onScan: () -> Unit, onSwitch: (Int) -> Uni
                         spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))
                 }
             }
+            delay(3000); expanded = false
         }
     }
 
