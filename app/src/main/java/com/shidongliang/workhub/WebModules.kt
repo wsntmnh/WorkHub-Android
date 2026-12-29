@@ -8,6 +8,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.view.View
 import android.webkit.WebView
 import android.widget.Toast
 import android.webkit.WebViewClient
@@ -511,9 +512,46 @@ class WhBridge(
     @JavascriptInterface fun event(name: String) { onEvent(name) }
 }
 
+/** Foldy 折叠切换时冻结全部网页层（1.5.6 流畅优化）：
+ *  卡顿根因之一是折叠动画每帧变换全屏 WebView，而页面 JS 定时器/动画
+ *  持续 invalidate，网页层被迫逐帧重绘，无法只变换缓存纹理。
+ *  freeze：WebView 切硬件层（内容预合成一张纹理缓存）+ onPause +
+ *  pauseTimers（停 JS 定时器/页面动画，不再产生重绘）；
+ *  折叠期间动画只对缓存纹理做 rotationY/scale/alpha 变换（transform-only）。
+ *  unfreeze：恢复图层类型、onResume、resumeTimers，页面状态/登录态不变，
+ *  JS 定时器只是暂停约 0.65 秒后继续。弱引用登记，模块销毁自动失效。 */
+object WebFreeze {
+    private val views: MutableSet<WebView> =
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<WebView, Boolean>())
+    fun register(wv: WebView) { views.add(wv) }
+    fun freeze() {
+        var first: WebView? = null
+        for (wv in views.toList()) {
+            try {
+                wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                wv.onPause()
+                if (first == null) first = wv
+            } catch (e: Exception) { }
+        }
+        try { first?.pauseTimers() } catch (e: Exception) { }
+    }
+    fun unfreeze() {
+        var first: WebView? = null
+        for (wv in views.toList()) {
+            try {
+                wv.onResume()
+                wv.setLayerType(View.LAYER_TYPE_NONE, null)
+                if (first == null) first = wv
+            } catch (e: Exception) { }
+        }
+        try { first?.resumeTimers() } catch (e: Exception) { }
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 fun makeWebView(context: Context, desktopUa: Boolean = false): WebView {
     val wv = WebView(context)
+    WebFreeze.register(wv)
     wv.settings.apply {
         javaScriptEnabled = true
         domStorageEnabled = true
