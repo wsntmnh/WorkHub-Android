@@ -4,9 +4,9 @@
         <item name="android:statusBarColor">#000000</item>
         <item name="android:navigationBarColor">#000000</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowBackground">#000000</item>
+        <item name="android:windowBackground">#F4F6FB</item>
         <!-- Android 12+ 系统启动画面背景与首屏一致，避免闪屏跳变 -->
-        <item name="android:windowSplashScreenBackground">#000000</item>
+        <item name="android:windowSplashScreenBackground">#F4F6FB</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/app_icon</item>
     </style>
 </resources>
