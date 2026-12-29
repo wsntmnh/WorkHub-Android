@@ -29,11 +29,16 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -46,6 +51,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -139,11 +146,31 @@ fun HubApp() {
             .let { if (it.size == 4) it else listOf(0, 1, 2, 3) })
     }
     var locked by remember { mutableStateOf(prefs.getBoolean("locked", false)) }
+    // 检测提示开关（同步 iOS 1.7.26）：默认关闭，独立持久化，主页设置里改
+    var vwmsDiag by remember { mutableStateOf(prefs.getBoolean("vwms.diag.enabled", false)) }
+    var hongxunDiag by remember { mutableStateOf(prefs.getBoolean("hongxun.diag.enabled", false)) }
+    // 卡片翻转展开（同步 iOS 1.7.28 第三个效果）：卡片绕 Y 轴翻到侧面，
+    // 软件层从另一侧翻正展开；右滑返回/快捷条切换不走此动画
+    var flippingId by remember { mutableStateOf<Int?>(null) }
+    val flipAngle = remember { Animatable(0f) }
+    val enteringAngle = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
     var dragX by remember { mutableFloatStateOf(0f) }
     var scanRequest by remember { mutableStateOf<Int?>(null) } // 哪个模块请求扫码 0/3
     val widthPx = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
 
     fun open(id: Int) { visited = visited + id; active = id; dragX = 0f }
+    fun openWithFlip(id: Int) {
+        if (flippingId != null || active != null) return
+        flippingId = id
+        scope.launch {
+            flipAngle.animateTo(88f, tween(260))
+            enteringAngle.snapTo(-88f)
+            open(id)
+            flipAngle.snapTo(0f); flippingId = null
+            enteringAngle.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow))
+        }
+    }
     fun goHome() {
         active = null; dragX = 0f
         try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 50)
@@ -160,8 +187,11 @@ fun HubApp() {
 
     Box(Modifier.fillMaxSize().background(Color(0xFFF4F6FB))) {
         // 主页（常驻底层）
-        HomeScreen(order, locked,
-            onOpen = { open(it) },
+        HomeScreen(order, locked, flippingId, flipAngle.value,
+            vwmsDiag, hongxunDiag,
+            onVwmsDiag = { vwmsDiag = it; prefs.edit().putBoolean("vwms.diag.enabled", it).apply() },
+            onHongxunDiag = { hongxunDiag = it; prefs.edit().putBoolean("hongxun.diag.enabled", it).apply() },
+            onOpen = { openWithFlip(it) },
             onMove = { id, dir ->
                 val list = order.toMutableList(); val i = list.indexOf(id)
                 val j = i + dir
@@ -179,13 +209,21 @@ fun HubApp() {
             Box(Modifier.fillMaxSize()
                 .zIndex(if (isActive) 2f else 1f)
                 .offset { IntOffset(if (isActive) dragX.roundToInt() else widthPx.roundToInt(), 0) }
+                .graphicsLayer {
+                    if (isActive) {
+                        rotationY = enteringAngle.value
+                        scaleX = if (enteringAngle.value == 0f) 1f else 0.96f
+                        scaleY = scaleX
+                        cameraDistance = 12f * density
+                    }
+                }
                 .background(Color.White)) {
                 when (m.id) {
-                    0 -> VwmsModule(active = isActive, scanSignal = scanRequest == 0,
+                    0 -> VwmsModule(active = isActive, diagEnabled = vwmsDiag, scanSignal = scanRequest == 0,
                         onScanHandled = { if (scanRequest == 0) scanRequest = null })
                     1 -> ScannerApp(active = isActive)
                     2 -> YuDiaoModule()
-                    3 -> HongXunModule(active = isActive, scanSignal = scanRequest == 3,
+                    3 -> HongXunModule(active = isActive, diagEnabled = hongxunDiag, scanSignal = scanRequest == 3,
                         onScanHandled = { if (scanRequest == 3) scanRequest = null })
                 }
             }
@@ -208,27 +246,56 @@ fun HubApp() {
 }
 
 @Composable
-private fun HomeScreen(order: List<Int>, locked: Boolean, onOpen: (Int) -> Unit,
+private fun HomeScreen(order: List<Int>, locked: Boolean, flippingId: Int?, flipAngle: Float,
+                       vwmsDiag: Boolean, hongxunDiag: Boolean,
+                       onVwmsDiag: (Boolean) -> Unit, onHongxunDiag: (Boolean) -> Unit,
+                       onOpen: (Int) -> Unit,
                        onMove: (Int, Int) -> Unit, onToggleLock: () -> Unit) {
-    Column(Modifier.fillMaxSize().padding(20.dp)) {
+    var showSettings by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize()
+        .background(Brush.linearGradient(listOf(Color(0xFFEBF5FF), Color(0xFFF5F0FF), Color.White)))
+        .padding(20.dp)) {
         Spacer(Modifier.height(36.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("仓储工作台", fontSize = 28.sp, fontWeight = FontWeight.Bold)
                 Text("选择要进入的软件", color = Color.Gray, fontSize = 14.sp)
             }
-            IconButton(onClick = onToggleLock) {
-                Icon(if (locked) Icons.Filled.Lock else Icons.Filled.LockOpen,
-                    contentDescription = if (locked) "解锁排序" else "锁定排序")
+            // 设置入口（玻璃胶囊）：排序锁定+检测开关都在设置里（iOS 1.7.26/1.7.27）
+            Surface(shape = RoundedCornerShape(50), color = Color.White.copy(alpha = 0.55f),
+                modifier = Modifier.border(1.dp,
+                    Brush.linearGradient(listOf(Color.White.copy(alpha = 0.9f), Color.White.copy(alpha = 0.25f))),
+                    RoundedCornerShape(50)),
+                onClick = { showSettings = true }) {
+                Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Settings, contentDescription = "设置",
+                        tint = Color.Gray, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("设置", fontSize = 13.sp, color = Color.Gray)
+                }
             }
         }
         Spacer(Modifier.height(24.dp))
         for (id in order) {
             val m = HUB_MODULES[id]
             Card(Modifier.fillMaxWidth().padding(vertical = 7.dp)
+                .graphicsLayer {
+                    if (flippingId == id) {
+                        rotationY = flipAngle
+                        scaleX = 1.03f; scaleY = 1.03f
+                        cameraDistance = 12f * density
+                    }
+                }
+                .shadow(14.dp, RoundedCornerShape(20.dp),
+                    ambientColor = m.color.copy(alpha = 0.16f), spotColor = m.color.copy(alpha = 0.16f))
+                .border(1.2.dp,
+                    Brush.linearGradient(listOf(Color.White.copy(alpha = 0.95f),
+                        m.color.copy(alpha = 0.35f), Color.White.copy(alpha = 0.25f))),
+                    RoundedCornerShape(20.dp))
                 .clickable { onOpen(id) },
                 shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.55f))) {
                 Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(54.dp).clip(RoundedCornerShape(15.dp))
                         .background(Brush.linearGradient(listOf(m.color, m.color.copy(alpha = 0.65f)))),
@@ -251,9 +318,41 @@ private fun HomeScreen(order: List<Int>, locked: Boolean, onOpen: (Int) -> Unit,
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.4.4 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.5.0 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
+    }
+    if (showSettings) {
+        AlertDialog(onDismissRequest = { showSettings = false },
+            title = { Text("设置") },
+            text = {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("主页排序锁定")
+                            Text("锁定后隐藏上移/下移按钮防误触", fontSize = 12.sp, color = Color.Gray)
+                        }
+                        Switch(checked = locked, onCheckedChange = { onToggleLock() })
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("上汽检测提示")
+                            Text("默认关闭，打开后底部显示检测小条", fontSize = 12.sp, color = Color.Gray)
+                        }
+                        Switch(checked = vwmsDiag, onCheckedChange = onVwmsDiag)
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("鸿讯检测提示")
+                            Text("默认关闭，打开后底部显示检测小条", fontSize = 12.sp, color = Color.Gray)
+                        }
+                        Switch(checked = hongxunDiag, onCheckedChange = onHongxunDiag)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showSettings = false }) { Text("完成") } })
     }
 }
 
@@ -272,7 +371,9 @@ private fun SideSwitcher(active: Int, onScan: () -> Unit, onSwitch: (Int) -> Uni
                 Modifier.offset { IntOffset(0, (offsetY + dragY).roundToInt()) }
                     .width(76.dp)
                     .clip(RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp))
-                    .background(Color.White.copy(alpha = 0.92f))
+                    .background(Brush.linearGradient(listOf(Color.White.copy(alpha = 0.72f), Color.White.copy(alpha = 0.45f))))
+                    .border(1.dp, Brush.linearGradient(listOf(Color.White.copy(alpha = 0.9f), Color.White.copy(alpha = 0.3f))),
+                        RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp))
                     .pointerInput(Unit) {
                         detectVerticalDragGestures(
                             onDragEnd = { offsetY = (offsetY + dragY).coerceIn(-600f, 600f); dragY = 0f },
