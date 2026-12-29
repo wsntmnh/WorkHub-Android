@@ -32,7 +32,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -52,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -72,6 +72,7 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -149,29 +150,37 @@ fun HubApp() {
     // 检测提示开关（同步 iOS 1.7.26）：默认关闭，独立持久化，主页设置里改
     var vwmsDiag by remember { mutableStateOf(prefs.getBoolean("vwms.diag.enabled", false)) }
     var hongxunDiag by remember { mutableStateOf(prefs.getBoolean("hongxun.diag.enabled", false)) }
-    // 卡片翻转展开（同步 iOS 1.7.28 第三个效果）：卡片绕 Y 轴翻到侧面，
-    // 软件层从另一侧翻正展开；右滑返回/快捷条切换不走此动画
-    var flippingId by remember { mutableStateOf<Int?>(null) }
-    val flipAngle = remember { Animatable(0f) }
-    val enteringAngle = remember { Animatable(0f) }
+    // 主页点击打开效果（1.5.2）：软件界面由小变大、中心放大展开（scale zoom）+淡入，
+    // 替代原卡片翻转；主页/快捷条玻璃效果保留。右滑返回/快捷条切换不走此动画。
+    var openingId by remember { mutableStateOf<Int?>(null) }
+    val openProgress = remember { Animatable(0f) } // 预置 0，回主页时复位
+    var openJob by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
     var dragX by remember { mutableFloatStateOf(0f) }
     var scanRequest by remember { mutableStateOf<Int?>(null) } // 哪个模块请求扫码 0/3
     val widthPx = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
 
-    fun open(id: Int) { visited = visited + id; active = id; dragX = 0f }
-    fun openWithFlip(id: Int) {
-        if (flippingId != null || active != null) return
-        flippingId = id
-        scope.launch {
-            flipAngle.animateTo(88f, tween(260))
-            enteringAngle.snapTo(-88f)
-            open(id)
-            flipAngle.snapTo(0f); flippingId = null
-            enteringAngle.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow))
+    fun open(id: Int) {
+        // 快捷条切换等非主页入口：取消未完成的放大动画，直接全屏显示
+        openJob?.cancel(); openJob = null; openingId = null
+        scope.launch { openProgress.snapTo(0f) }
+        visited = visited + id; active = id; dragX = 0f
+    }
+    fun openWithZoom(id: Int) {
+        if (openingId != null || active != null) return
+        openingId = id
+        visited = visited + id; active = id; dragX = 0f
+        openJob = scope.launch {
+            openProgress.snapTo(0f)
+            // 弹簧展开：scale 从小到大带轻微回弹定格，alpha 同步淡入（见模块层 graphicsLayer）
+            openProgress.animateTo(1f,
+                spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))
+            openingId = null; openJob = null
         }
     }
     fun goHome() {
+        openJob?.cancel(); openJob = null; openingId = null
+        scope.launch { openProgress.snapTo(0f) }
         active = null; dragX = 0f
         try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 50)
             .startTone(ToneGenerator.TONE_PROP_BEEP, 80) } catch (e: Exception) { }
@@ -187,11 +196,11 @@ fun HubApp() {
 
     Box(Modifier.fillMaxSize().background(Color(0xFFF4F6FB))) {
         // 主页（常驻底层）
-        HomeScreen(order, locked, flippingId, flipAngle.value,
+        HomeScreen(order, locked,
             vwmsDiag, hongxunDiag,
             onVwmsDiag = { vwmsDiag = it; prefs.edit().putBoolean("vwms.diag.enabled", it).apply() },
             onHongxunDiag = { hongxunDiag = it; prefs.edit().putBoolean("hongxun.diag.enabled", it).apply() },
-            onOpen = { openWithFlip(it) },
+            onOpen = { openWithZoom(it) },
             onMove = { id, dir ->
                 val list = order.toMutableList(); val i = list.indexOf(id)
                 val j = i + dir
@@ -210,11 +219,16 @@ fun HubApp() {
                 .zIndex(if (isActive) 2f else 1f)
                 .offset { IntOffset(if (isActive) dragX.roundToInt() else widthPx.roundToInt(), 0) }
                 .graphicsLayer {
-                    if (isActive) {
-                        rotationY = enteringAngle.value
-                        scaleX = if (enteringAngle.value == 0f) 1f else 0.96f
+                    if (isActive && openingId == m.id) {
+                        // 中心放大展开：0.72 -> 1.0（弹簧可轻微过冲后定格），同步淡入；
+                        // 展开中带圆角裁切，定格后圆角归零全屏
+                        val p = openProgress.value
+                        transformOrigin = TransformOrigin.Center
+                        scaleX = 0.72f + 0.28f * p
                         scaleY = scaleX
-                        cameraDistance = 12f * density
+                        alpha = p.coerceIn(0f, 1f)
+                        shape = RoundedCornerShape((28f * (1f - p.coerceIn(0f, 1f))).dp)
+                        clip = true
                     }
                 }
                 .background(Color.White)) {
@@ -238,7 +252,8 @@ fun HubApp() {
                         onDragCancel = { dragX = 0f }
                     ) { _, amount -> dragX = (dragX + amount).coerceIn(0f, widthPx) }
                 })
-            SideSwitcher(active = active!!,
+            // 放大展开动画期间先不显示快捷条，定格后再出现
+            if (openingId == null) SideSwitcher(active = active!!,
                 onScan = { scanRequest = active },
                 onSwitch = { open(it) })
         }
@@ -246,7 +261,7 @@ fun HubApp() {
 }
 
 @Composable
-private fun HomeScreen(order: List<Int>, locked: Boolean, flippingId: Int?, flipAngle: Float,
+private fun HomeScreen(order: List<Int>, locked: Boolean,
                        vwmsDiag: Boolean, hongxunDiag: Boolean,
                        onVwmsDiag: (Boolean) -> Unit, onHongxunDiag: (Boolean) -> Unit,
                        onOpen: (Int) -> Unit,
@@ -280,13 +295,6 @@ private fun HomeScreen(order: List<Int>, locked: Boolean, flippingId: Int?, flip
         for (id in order) {
             val m = HUB_MODULES[id]
             Card(Modifier.fillMaxWidth().padding(vertical = 7.dp)
-                .graphicsLayer {
-                    if (flippingId == id) {
-                        rotationY = flipAngle
-                        scaleX = 1.03f; scaleY = 1.03f
-                        cameraDistance = 12f * density
-                    }
-                }
                 .shadow(14.dp, RoundedCornerShape(20.dp),
                     ambientColor = m.color.copy(alpha = 0.16f), spotColor = m.color.copy(alpha = 0.16f))
                 .border(1.2.dp,
@@ -318,7 +326,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean, flippingId: Int?, flip
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.5.1 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.5.2 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
