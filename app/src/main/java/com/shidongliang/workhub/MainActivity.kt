@@ -228,6 +228,9 @@ class CameraHolder {
 
 /** 任意线程可调用：后台线程直接 Toast 会抛异常/不显示，统一切回主线程 */
 fun Context.toast(msg: String) {
+    // 1.5.17：全部界面成功/填入/信息提示关闭，只保留安全核对/失败警告
+    val keep = listOf("不一致","未自动确认","未成功","失败","请核对","请手动","没找到","没反应","请输入","不自动填入","未重复","未识别","不正确","不能为空","不一致","无法","还没","没有搜到","正在处理上一条","请先完成确认","密码")
+    if (keep.none { msg.contains(it) }) return
     if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     else android.os.Handler(android.os.Looper.getMainLooper()).post {
