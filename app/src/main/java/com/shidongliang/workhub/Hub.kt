@@ -118,6 +118,15 @@ object CredentialVault {
     }
 }
 
+/** 系统内存警告信号（1.5.12）：MainActivity.onTrimMemory/onLowMemory 转发到这里，
+ *  Hub 收到临界级别时释放停靠模块（见 HubApp 内处理）。普通对象+Compose 状态，
+ *  任意线程可写、主线程组合读取。 */
+object MemoryTrim {
+    var level by mutableIntStateOf(0)
+    var tick by mutableIntStateOf(0)
+    fun onTrim(l: Int) { level = l; tick++ }
+}
+
 @Composable
 fun HubApp() {
     val context = LocalContext.current
@@ -177,6 +186,25 @@ fun HubApp() {
     val scope = rememberCoroutineScope()
     var dragX by remember { mutableFloatStateOf(0f) }
     var scanRequest by remember { mutableStateOf<Int?>(null) } // 哪个模块请求扫码 0/3
+    // 内存警告清理（1.5.12，同步 iOS）：RUNNING_LOW(10) 只清全部 WebView
+    // 内存缓存；真临界级别 RUNNING_CRITICAL(15)/MODERATE(60)/COMPLETE(80，
+    // 含 onLowMemory)再释放停靠模块的常驻组合（WebView destroy、相机解绑、
+    // 扫码记录重载），只留当前模块不动——当前页业务/登录态不受影响，停靠
+    // 模块下次进入重新挂载，Cookie+本机加密凭据自动登录照旧。UI_HIDDEN(20)/
+    // BACKGROUND(40) 是切后台的常规通知，不拆模块，免得每次切后台回来都要
+    // 重载。与其被系统整进程杀掉全部丢失，不如先主动让出停靠模块的内存。
+    // 动画中只清缓存不拆模块，防转场目标被中途销毁错位。
+    LaunchedEffect(MemoryTrim.tick) {
+        if (MemoryTrim.tick == 0) return@LaunchedEffect
+        val level = MemoryTrim.level
+        if (level == 10 || level == 15 || level == 60 || level == 80)
+            WebFreeze.clearMemoryCaches()
+        if ((level == 15 || level == 60 || level == 80) &&
+            !switching && openingId == null && prewarmId == null) {
+            val keep = active?.let { setOf(it) } ?: emptySet()
+            if (visited != keep) visited = keep
+        }
+    }
     val widthPx = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
 
     fun cancelSwitch() {
@@ -197,7 +225,8 @@ fun HubApp() {
             openJob?.cancel(); openJob = null; openingId = null
             if (openProgress.value != 0f) scope.launch { openProgress.snapTo(0f) }
         }
-        if (id !in visited) visited = visited + id // 目标模块先常驻组合，展开时不重建、登录态不变
+        val firstVisit = id !in visited
+        if (firstVisit) visited = visited + id // 目标模块先常驻组合，展开时不重建、登录态不变
         if (dragX != 0f) dragX = 0f
         if (from == null) { active = id; return }
         switchInFlight[0] = true
@@ -214,6 +243,12 @@ fun HubApp() {
                 if (switchProgress.value != 0f) switchProgress.snapTo(0f)
                 withFrameNanos { }
                 withFrameNanos { }
+                // 拆挂载与动画（1.5.12）：首次进入的目标模块在预热帧里才刚
+                // 挂载（WebView 构造+loadUrl / 相机绑定都是重活），再多等
+                // 两帧让挂载/布局/首绘落定，之后才冻结+开始卡片动画，
+                // 不让挂载峰值与全屏合成动画同帧叠加（点软件闪退/内存
+                // 峰值来源之一）。已常驻模块不额外等待，切换速度不变。
+                if (firstVisit) { withFrameNanos { }; withFrameNanos { } }
                 if (switchGen[0] != gen) return@launch // 已被取消/回主页接管，finally 不解冻（接管方已处理）
                 // 预热绘制完成之后才冻结网页（1.5.10 时序修正）：旧版先
                 // freeze（onPause+停定时器+切硬件层）再预热，被暂停的
@@ -253,6 +288,12 @@ fun HubApp() {
             // 又缩回去（残影来源之一）；模块首帧即 scale 0.70/alpha 0 真实渲染
             openProgress.snapTo(0f)
             visited = visited + id; active = id; dragX = 0f
+            // 拆挂载与动画（1.5.12）：模块先挂载（进度 0=alpha 0，主页仍
+            // 全显不淡出），等三帧让 WebView 构造/loadUrl、相机绑定、
+            // 布局首绘落定，再开始展开动画。旧版挂载与全屏 scale 合成
+            // 同帧启动，内存/CPU 峰值叠加，低内存机点软件易闪退。
+            withFrameNanos { }; withFrameNanos { }; withFrameNanos { }
+            if (openingId != id) return@launch // 已被回主页/取消接管
             // 弹簧展开（1.5.4 放慢，解决太快看不出）：旧 stiffness 400 约 0.23 秒就定格；
             // 改 stiffness 55 + damping 0.88，约 0.65 秒平滑定格（微过冲），alpha 同步淡入
             openProgress.animateTo(1f,
@@ -340,7 +381,12 @@ fun HubApp() {
             // 预合成：目标屏整屏放到当前屏正下方（z=2 < 当前屏 3，被其
             // 不透明白底完全遮住）真绘制两帧，纹理先上传 GPU 再开始动画
             val isPrewarm = prewarmId == m.id && !isActive
-            Box(Modifier.fillMaxSize()
+            // 减常驻全屏层（1.5.12）：停靠模块（非当前/非转场/非预热）已
+            // 整体移到屏外，不再套全屏 graphicsLayer（alpha=0 也要建一整
+            // 屏离屏层参与合成）也不垫全屏白底，只保留偏移定位；组合与
+            // WebView/页面状态常驻不变。当前/转场/预热模块照旧走图层动画。
+            val parked = !isActive && !isSwitchFrom && !isPrewarm
+            val moduleModifier = Modifier.fillMaxSize()
                 .zIndex(when { isActive -> 3f; isSwitchFrom || isPrewarm -> 2f; else -> 1f })
                 .offset {
                     val x = when {
@@ -350,6 +396,7 @@ fun HubApp() {
                     }
                     IntOffset(x.roundToInt(), 0)
                 }
+            Box((if (parked) moduleModifier else moduleModifier
                 .graphicsLayer {
                     when {
                         isSwitchFrom || isSwitchIn -> {
@@ -399,14 +446,20 @@ fun HubApp() {
                         }
                     }
                 }
-                .background(Color.White)) {
+                .background(Color.White))) {
                 when (m.id) {
                     0 -> VwmsModule(active = isActive, diagEnabled = vwmsDiag, scanSignal = scanRequest == 0,
                         onScanHandled = onVwmsScanHandled)
                     // 切换动画中先不恢复相机分析（1.5.10）：MLKit 逐帧分析
                     // 与 520ms 转场抢主线程/算力，落定后 active 才变 true
                     // 开始识别，预览画面滑动中照常显示，流程不变
-                    1 -> ScannerApp(active = isActive && !switching)
+                    // 打开展开动画中同样先不恢复相机分析（1.5.12 拆挂载与
+                    // 动画）：预览在挂载阶段就绑好，MLKit 分析等落定再跑；
+                    // 停靠时 mountCamera=false 解绑相机释放预览流（见
+                    // ScanScreen），预热帧提前挂回、退后卡滑动中不解绑
+                    // （防旧卡预览中途变黑），切换落定即可扫。
+                    1 -> ScannerApp(active = isActive && !switching && openingId == null,
+                        mountCamera = isActive || isPrewarm || isSwitchFrom)
                     2 -> YuDiaoModule()
                     3 -> HongXunModule(active = isActive, diagEnabled = hongxunDiag, scanSignal = scanRequest == 3,
                         onScanHandled = onHongxunScanHandled)
@@ -432,7 +485,11 @@ fun HubApp() {
         // 84dp 透明遮罩吞掉动画期间的点按，防隐形按钮被误触/动画重入；
         // 落定时只是 alpha 回 1，无重建、无位置重置。
         if (active != null) {
-            Box(Modifier.fillMaxSize().zIndex(5f).graphicsLayer {
+            // 减常驻全屏层（1.5.12）：快捷条只占右侧 84dp，包裹层/防误触
+            // 遮罩都收窄到 84dp 宽，不再各建一层全屏合成层；常驻组合与
+            // alpha 显隐语义不变，位置/拖动不变。
+            Box(Modifier.align(Alignment.CenterEnd).width(84.dp).fillMaxHeight()
+                .zIndex(5f).graphicsLayer {
                 alpha = if (switching || prewarmId != null || openingId != null) 0f else 1f
             }) {
                 SideSwitcher(active = active!!,
@@ -440,13 +497,12 @@ fun HubApp() {
                     onSwitch = onSideSwitch)
             }
             if (switching || prewarmId != null || openingId != null) {
-                Box(Modifier.fillMaxSize().zIndex(6f), contentAlignment = Alignment.CenterEnd) {
-                    Box(Modifier.width(84.dp).fillMaxHeight().pointerInput(Unit) {
-                        awaitPointerEventScope {
-                            while (true) awaitPointerEvent().changes.forEach { it.consume() }
-                        }
-                    })
-                }
+                Box(Modifier.align(Alignment.CenterEnd).width(84.dp).fillMaxHeight()
+                    .zIndex(6f).pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                    }
+                })
             }
         }
     }
@@ -522,7 +578,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.5.10 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.5.12 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
@@ -720,7 +776,7 @@ private fun SideSwitcher(active: Int, onScan: () -> Unit, onSwitch: (Int) -> Uni
         ) { change, _ -> onBarDrag(change) }
     }
 
-    Box(Modifier.fillMaxSize().zIndex(5f), contentAlignment = Alignment.CenterEnd) {
+    Box(Modifier.width(84.dp).fillMaxHeight().zIndex(5f), contentAlignment = Alignment.CenterEnd) {
         AnimatedVisibility(expanded,
             enter = slideInHorizontally { it } + fadeIn(),
             exit = slideOutHorizontally { it } + fadeOut()) {
