@@ -196,7 +196,22 @@ function whHxExcludedTap(target, cy){
   }
   return false;
 }
+// 入库确认弹窗守卫（1.5.15 同步 iOS 1.7.44，只改鸿讯）：弹窗可见
+// （入库确认+实际库位+确认入库同屏）时禁止填车架号/自动搜索/自动确认，
+// 只选实际库位+手动确认入库；弹窗外原自动填+搜索保留。
+function whHxInboundConfirmOpen(){
+  var need={'入库确认':0,'实际库位':0,'确认入库':0};
+  var els=document.querySelectorAll('div,span,p,button,a,uni-button,label');
+  for(var i=0;i<els.length;i++){
+    var t=((els[i].innerText||els[i].textContent||'')+'').replace(/\s+/g,'');
+    if(!(t in need)) continue;
+    var r=els[i].getBoundingClientRect();
+    if(r.width>0&&r.height>0) need[t]=1;
+  }
+  return need['入库确认']&&need['实际库位']&&need['确认入库'];
+}
 function whHxAfterFill(target, v){
+  if(whHxInboundConfirmOpen()){ whHxDiag('入库确认弹窗：不填不搜'); return; }
   function norm(t){ return ((t||'')+'').replace(/\s+/g,''); }
   function tap(el){ var r=el.getBoundingClientRect(), x=r.left+r.width/2, y=r.top+r.height/2;
     var ev; try{ ev=new PointerEvent('click',{bubbles:true,cancelable:true,clientX:x,clientY:y,pointerId:1}); }
@@ -335,6 +350,7 @@ function whHxAfterFill(target, v){
     }catch(e){}
   }
   setTimeout(function(){
+    if(whHxInboundConfirmOpen()) return; // 弹窗已开：停链，不搜索不弹提示
     if(location.href!==startHref) return;
     if(((target.value||'')+'').toUpperCase()!==v.toUpperCase()) return;
     var dup=(window.__whHxSearchEl===target&&window.__whHxSearchVin===v
@@ -354,6 +370,7 @@ function whHxAfterFill(target, v){
     var waited=0;
     var timer=setInterval(function(){
       waited+=100;
+      if(whHxInboundConfirmOpen()){ clearInterval(timer); return; }
       if(location.href!==startHref||waited>3000){ clearInterval(timer); return; }
       var now=confirms();
       for(var i=0;i<now.length;i++){
@@ -930,6 +947,10 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
                         vinBlockedRef[0] = name; pendingChainRef[0] = null
                         Toast.makeText(context, "未比对到完整车架号，未自动确认，请核对", Toast.LENGTH_LONG).show()
                     }
+                    name == "endfail" -> Toast.makeText(context,
+                        "结束驳运未成功，未返回下线管理", Toast.LENGTH_SHORT).show()
+                    name == "endtimeout" -> Toast.makeText(context,
+                        "结束驳运结果未确认，未返回下线管理", Toast.LENGTH_SHORT).show()
                     else -> pendingChainRef[0] = when (name) {
                         "offline" -> "下线驳运"; "inbound" -> "入库驳运"; else -> null }
                 }
@@ -938,7 +959,7 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
             override fun onPageFinished(view: WebView, url: String) {
                 CookieManager.getInstance().flush()
                 val cred = CredentialVault.load(context, "vwms")
-                view.evaluateJavascript(JS_FILL_INTO + "window.__whDiagEnabled=${diagEnabledState.value};" + jsLogin("vwms", cred) + VWMS_TAP_JS, null)
+                view.evaluateJavascript(JS_FILL_INTO + JS_ROUTE + JS_GOTO + "window.__whDiagEnabled=${diagEnabledState.value};" + jsLogin("vwms", cred) + VWMS_TAP_JS, null)
             }
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
                 val scheme = req.url.scheme ?: ""
@@ -1051,6 +1072,61 @@ const val VWMS_TAP_JS = """
   document.addEventListener('click', function(e){
     if(e && !e.isTrusted) return;
     var el=e.target;
+    // 下线驳运手动结束成功自动退回下线管理（1.5.15 同步 iOS 1.7.45，
+    // 只改上汽下线驳运）：结束仍手动点不自动点、不拦截；成功提示新出现/
+    // 页面离开下线驳运/结束按钮持续消失才返回；确认框等手动确认（取消停），
+    // 失败提示/超时不返回。其它驳运不扩大。
+    (function(){
+      var node=el, isEnd=false;
+      for(var d=0;d<5&&node;d++){
+        if(((node.innerText||node.textContent||'')+'').replace(/\s+/g,'')==='结束驳运'){ isEnd=true; break; }
+        node=node.parentElement;
+      }
+      if(!isEnd) return;
+      var page=(typeof whHashPage==='function')?whHashPage().page:'';
+      var bodyT=(document.body&&document.body.innerText)||'';
+      if(page!=='下线驳运' && bodyT.indexOf('下线驳运')<0) return;
+      if(window.__whEndWatch) return; window.__whEndWatch=true;
+      function txt(){ return (document.body&&document.body.innerText)||''; }
+      function hasBtn(name){
+        var out=false;
+        document.querySelectorAll('button,div,span,a').forEach(function(b){
+          if(out) return;
+          if(((b.innerText||b.textContent||'')+'').replace(/\s+/g,'')!==name) return;
+          var r=b.getBoundingClientRect(); if(r.width>0&&r.height>0) out=true;
+        });
+        return out;
+      }
+      function succSig(){ var m=txt().match(/驳运成功|结束成功|操作成功|提交成功/g); return m?m.length:0; }
+      function failSig(){ var m=txt().match(/驳运失败|结束失败|操作失败|提交失败/g); return m?m.length:0; }
+      var baseSucc=succSig(), baseFail=failSig(), startHref=location.href;
+      var waited=0, gonePolls=0, sawConfirm=false, deadline=30000;
+      var timer=setInterval(function(){
+        waited+=400;
+        function stop(){ clearInterval(timer); window.__whEndWatch=false; }
+        if(failSig()>baseFail){ stop();
+          try{ WhBridge.event('endfail'); }catch(e2){} return; }
+        var confirmOpen=hasBtn('确认')&&hasBtn('取消');
+        if(confirmOpen){ sawConfirm=true; deadline=waited+30000; gonePolls=0; return; }
+        if(sawConfirm && hasBtn('结束驳运')){ stop(); return; } // 取消确认
+        var nowPage=(typeof whHashPage==='function')?whHashPage().page:'';
+        var leftPage=(nowPage && nowPage!=='下线驳运') || location.href!==startHref;
+        if(!hasBtn('结束驳运') && txt().indexOf('加载')<0) gonePolls++; else gonePolls=0;
+        if(succSig()>baseSucc || leftPage || (waited>=1600 && gonePolls>=3)){
+          stop();
+          (async function(){
+            for(var i=0;i<3;i++){
+              if(typeof whArrived==='function' && whArrived('下线管理')) return;
+              if(typeof whGoBack==='function') await whGoBack();
+              await new Promise(function(r){ setTimeout(r,350); });
+            }
+          })();
+          return;
+        }
+        if(waited>deadline){ stop();
+          try{ WhBridge.event('endtimeout'); }catch(e2){} }
+      },400);
+    })();
     if(!whIsVinInput(el)){
       if(window.__whDiagEnabled){ try{ WhBridge.event('diag:点框判定：没认出 VIN 框'); }catch(e2){} }
       return;
@@ -1084,6 +1160,9 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
             onEvent = { name ->
                 if (name.startsWith("diag:") && diagEnabledState.value)
                     diagText = "鸿讯检测：" + name.removePrefix("diag:")
+                if(name == "hxconfirmopen")
+                    Toast.makeText(context, "入库确认弹窗内不自动填入，请选库位后手动确认入库",
+                        Toast.LENGTH_SHORT).show()
             }), "WhBridge")
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
@@ -1110,6 +1189,7 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
                 saveWarehouseRecord(context, "鸿讯物流", vin)
                 eval("""(function(){ $JS_FILL_INTO $JS_HX_AUTO
                   window.__whLastVin='$vin'; window.__whLastVinAt=Date.now();
+                  if(whHxInboundConfirmOpen()){ try{ WhBridge.event('hxconfirmopen'); }catch(e){} return; }
                   var el=whFindVinInput();
                   // 扫码回填守卫（1.5.14）：只填真 VIN 框，实际库位等库位框不误填
                   if(el && !whHxExcludedTap(el,
@@ -1184,6 +1264,7 @@ const val HONGXUN_TAP_JS = """
     if(!touch) return;
     var cx=touch.clientX, cy=touch.clientY;
     var el=document.elementFromPoint(cx, cy) || e.target;
+    if(typeof whHxInboundConfirmOpen==='function' && whHxInboundConfirmOpen()) return;
     // 登录框不扫不填（同步 iOS 1.7.18）
     var pw=document.querySelector('input[type=password]');
     if(pw){ var pr=pw.getBoundingClientRect(); if(pr.width>0&&pr.height>0) return; }
