@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
@@ -142,6 +143,20 @@ fun HubApp() {
     // 检测提示开关（同步 iOS 1.7.26）：默认关闭，独立持久化，主页设置里改
     var vwmsDiag by remember { mutableStateOf(prefs.getBoolean("vwms.diag.enabled", false)) }
     var hongxunDiag by remember { mutableStateOf(prefs.getBoolean("hongxun.diag.enabled", false)) }
+    // 窗口化模式（1.5.15 同步 iOS 1.7.43）：主页设置开关默认关；开后四模块
+    // 小窗口拖标题栏移动/右下角缩放/点标题栏置前/最大化/关闭藏窗（常驻不拆、
+    // 登录保留，主页在底下点卡片重开）；关恢复全屏+右滑返回。相机只聚焦窗口跑。
+    var windowEnabled by remember { mutableStateOf(prefs.getBoolean("workhub.window.enabled", false)) }
+    val winOrigin = remember { mutableStateMapOf<Int, Offset>() } // dp
+    val winSize = remember { mutableStateMapOf<Int, Size>() } // dp
+    val winZ = remember { mutableStateMapOf<Int, Int>() }
+    var winZTop by remember { mutableIntStateOf(0) }
+    var winClosed by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var winMaximized by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    fun focusWindow(id: Int) {
+        visited = visited + id; winClosed = winClosed - id
+        winZTop++; winZ[id] = winZTop; active = id; dragX = 0f
+    }
     // 主页点击打开效果（1.5.2，1.5.4 放慢）：软件界面由小变大、中心放大展开（scale zoom）+淡入，
     // 替代原卡片翻转；主页/快捷条玻璃效果保留。右滑返回不走此动画，
     // 快捷条切换走下面的多任务卡片叠放转场（1.5.8，替代 1.5.7 立方体）。
@@ -200,12 +215,13 @@ fun HubApp() {
         if (level == 10 || level == 15 || level == 60 || level == 80)
             WebFreeze.clearMemoryCaches()
         if ((level == 15 || level == 60 || level == 80) &&
-            !switching && openingId == null && prewarmId == null) {
+            !switching && openingId == null && prewarmId == null && !windowEnabled) {
             val keep = active?.let { setOf(it) } ?: emptySet()
             if (visited != keep) visited = keep
         }
     }
     val widthPx = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
+    val floatDyPx = with(LocalDensity.current) { 14.dp.toPx() } // 卡片上浮位移（graphicsLayer 内不能读 CompositionLocal）
 
     fun cancelSwitch() {
         switchGen[0]++; switchInFlight[0] = false
@@ -217,6 +233,7 @@ fun HubApp() {
         // 滑入放大叠上，约 0.52 秒。
         // 转场/预合成中忽略重复切换，防连点错位；同步锁在点击当帧置位，
         // 不等协程（旧版协程跑起来前连点会 launch 两个转场互相覆盖）。
+        if (windowEnabled) { focusWindow(id); return }
         val from = active
         if (switchInFlight[0] || switching || prewarmId != null || from == id) return
         // 只在真有打开动画在跑时才取消/复位：旧版每次切换都无条件
@@ -259,8 +276,8 @@ fun HubApp() {
                 WebFreeze.freeze()
                 prewarmId = null
                 switchFrom = from; active = id; switching = true
-                switchProgress.animateTo(1f,
-                    tween(durationMillis = 520, easing = CubicBezierEasing(0.3f, 0.05f, 0.2f, 1f)))
+                // 卡片上浮（1.5.15 同步 iOS 1.7.43）：弹簧约 0.55 秒
+                switchProgress.animateTo(1f, spring(dampingRatio = 0.88f, stiffness = 90f))
                 // 落定分摊：先定格（新屏回正、旧屏停靠），等一帧后 finally
                 // 才解冻网页，避免定格与网页恢复挤在同一帧顿一下；进度在
                 // 定格后顺手复位 0（此时无读者，不触发重绘），下次切换
@@ -280,6 +297,7 @@ fun HubApp() {
         }
     }
     fun openWithZoom(id: Int) {
+        if (windowEnabled) { focusWindow(id); return }
         if (openingId != null || active != null) return
         cancelSwitch()
         openingId = id // 先占位防重复点按，起始帧就绪后再切入（同步 iOS 先置小而透明再展开）
@@ -297,7 +315,7 @@ fun HubApp() {
             // 弹簧展开（1.5.4 放慢，解决太快看不出）：旧 stiffness 400 约 0.23 秒就定格；
             // 改 stiffness 55 + damping 0.88，约 0.65 秒平滑定格（微过冲），alpha 同步淡入
             openProgress.animateTo(1f,
-                spring(dampingRatio = 0.88f, stiffness = 55f))
+                spring(dampingRatio = 0.88f, stiffness = 90f)) // 卡片上浮约 0.55 秒
             openingId = null; openJob = null
         }
     }
@@ -337,11 +355,22 @@ fun HubApp() {
     val onHongxunScanHandled = remember { { if (scanRequest == 3) scanRequest = null } }
     val onSideScan = remember { { scanRequest = active } }
     val onSideSwitch = remember { { id: Int -> open(id) } }
+    val onWindowToggleStable = remember { { v: Boolean ->
+        windowEnabled = v; prefs.edit().putBoolean("workhub.window.enabled", v).apply()
+        if (v) { active?.let { focusWindow(it) } } else { winClosed = emptySet(); winMaximized = emptySet() }
+    } }
 
-    BackHandler(enabled = active != null) { goHome() }
+    BackHandler(enabled = active != null) {
+        if (windowEnabled) {
+            val cur = active!!
+            winClosed = winClosed + cur
+            active = winZ.entries.filter { it.key !in winClosed && it.key in visited }
+                .maxByOrNull { it.value }?.key
+        } else goHome()
+    }
 
     // 转场中根背景直接深色衬托两屏明暗，不再叠一层全屏衬底（少一层 overdraw）
-    Box(Modifier.fillMaxSize().background(if (switching) Color(0xFF0B0F1A) else Color(0xFFF4F6FB))) {
+    Box(Modifier.fillMaxSize().background(Color(0xFFF4F6FB))) {
         // 主页（常驻底层）；被软件全屏盖住时 alpha=0 保组合、跳过绘制
         // （1.5.10 显隐修正）：旧版只在转场中 alpha=0，平时在不透明
         // 软件层底下仍每帧绘制渐变+四卡阴影（整屏 overdraw），且落定帧
@@ -351,6 +380,7 @@ fun HubApp() {
         // 拖动不触发重组）。
         Box(Modifier.fillMaxSize().graphicsLayer {
             alpha = when {
+                windowEnabled -> 1f
                 switching || prewarmId != null -> 0f
                 openingId != null && active != null ->
                     1f - openProgress.value.coerceIn(0f, 1f)
@@ -359,7 +389,8 @@ fun HubApp() {
             }
         }) {
         HomeScreen(order, locked,
-            vwmsDiag, hongxunDiag,
+            vwmsDiag, hongxunDiag, windowEnabled,
+            onWindowToggle = onWindowToggleStable,
             onVwmsDiag = onVwmsDiagStable,
             onHongxunDiag = onHongxunDiagStable,
             onOpen = onOpenStable,
@@ -385,6 +416,96 @@ fun HubApp() {
             // 整体移到屏外，不再套全屏 graphicsLayer（alpha=0 也要建一整
             // 屏离屏层参与合成）也不垫全屏白底，只保留偏移定位；组合与
             // WebView/页面状态常驻不变。当前/转场/预热模块照旧走图层动画。
+            if (windowEnabled) {
+                if (m.id !in winClosed) {
+                    val density = LocalDensity.current
+                    val scrW = LocalConfiguration.current.screenWidthDp.toFloat()
+                    val scrH = LocalConfiguration.current.screenHeightDp.toFloat()
+                    val maximized = m.id in winMaximized
+                    val origin = if (maximized) Offset(0f, 0f)
+                        else winOrigin[m.id] ?: Offset(16f + m.id * 18f, 90f + m.id * 36f)
+                    val size = if (maximized) Size(scrW, scrH)
+                        else winSize[m.id] ?: Size((scrW - 32f).coerceAtLeast(240f),
+                            (scrH - 220f).coerceIn(320f, 620f))
+                    Box(Modifier.offset { IntOffset(
+                            with(density) { origin.x.dp.roundToPx() },
+                            with(density) { origin.y.dp.roundToPx() }) }
+                        .size(size.width.dp, size.height.dp)
+                        .zIndex(3f + (winZ[m.id] ?: 0))
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.White)
+                        .border(1.dp, if (isActive) m.color else Color.LightGray,
+                            RoundedCornerShape(16.dp))) {
+                        Column(Modifier.fillMaxSize()) {
+                            Row(Modifier.fillMaxWidth().height(40.dp)
+                                .background(m.color.copy(alpha = if (isActive) 0.18f else 0.08f))
+                                .pointerInput(m.id, maximized) {
+                                    detectDragGestures { change, drag ->
+                                        change.consume(); focusWindow(m.id)
+                                        if (!maximized) {
+                                            val cur = winOrigin[m.id] ?: origin
+                                            winOrigin[m.id] = Offset(
+                                                (cur.x + drag.x / density.density)
+                                                    .coerceIn(0f, (scrW - 120f).coerceAtLeast(0f)),
+                                                (cur.y + drag.y / density.density)
+                                                    .coerceIn(0f, (scrH - 80f).coerceAtLeast(0f)))
+                                        }
+                                    }
+                                }
+                                .clickable { focusWindow(m.id) }
+                                .padding(start = 12.dp, end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text(m.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f))
+                                IconButton(onClick = {
+                                    focusWindow(m.id)
+                                    winMaximized = if (maximized) winMaximized - m.id
+                                        else winMaximized + m.id
+                                }, modifier = Modifier.size(36.dp)) {
+                                    Icon(if (maximized) Icons.Filled.FullscreenExit
+                                        else Icons.Filled.Fullscreen,
+                                        contentDescription = "最大化", modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(onClick = {
+                                    winClosed = winClosed + m.id
+                                    if (active == m.id) active = winZ.entries
+                                        .filter { it.key !in winClosed && it.key in visited }
+                                        .maxByOrNull { it.value }?.key
+                                }, modifier = Modifier.size(36.dp)) {
+                                    Icon(Icons.Filled.Close, contentDescription = "关闭窗口",
+                                        modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                when (m.id) {
+                                    0 -> VwmsModule(active = isActive, diagEnabled = vwmsDiag,
+                                        scanSignal = scanRequest == 0, onScanHandled = onVwmsScanHandled)
+                                    1 -> ScannerApp(active = isActive, mountCamera = isActive)
+                                    2 -> YuDiaoModule()
+                                    3 -> HongXunModule(active = isActive, diagEnabled = hongxunDiag,
+                                        scanSignal = scanRequest == 3, onScanHandled = onHongxunScanHandled)
+                                }
+                            }
+                        }
+                        if (!maximized) Box(Modifier.align(Alignment.BottomEnd).size(32.dp)
+                            .pointerInput(m.id) {
+                                detectDragGestures { change, drag ->
+                                    change.consume(); focusWindow(m.id)
+                                    val cur = winSize[m.id] ?: size
+                                    winSize[m.id] = Size(
+                                        (cur.width + drag.x / density.density)
+                                            .coerceIn(240f, scrW),
+                                        (cur.height + drag.y / density.density)
+                                            .coerceIn(320f, scrH))
+                                }
+                            }, contentAlignment = Alignment.Center) {
+                            Icon(Icons.Filled.OpenInFull, contentDescription = "缩放窗口",
+                                tint = Color.Gray, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+                continue
+            }
             val parked = !isActive && !isSwitchFrom && !isPrewarm
             val moduleModifier = Modifier.fillMaxSize()
                 .zIndex(when { isActive -> 3f; isSwitchFrom || isPrewarm -> 2f; else -> 1f })
@@ -405,19 +526,21 @@ fun HubApp() {
                             // 变暗，新卡从右滑入放大叠上（不透明盖住旧卡）；
                             // 中途两卡约 0.93 大小左右错开，圆角+深色背景
                             // 露出叠放层次。只改图层变换属性，纹理已预合成。
-                            translationY = 0f
-                            shape = cardShape; clip = true
-                            shadowElevation = 0f // 无阴影模糊，深度靠缩放/错位/变暗
+                            // 卡片上浮（1.5.15）：旧缩小上移淡出退后，新
+                            // scale 0.88→1 下移 14dp 上浮、透明度 0.6→1
+                            shape = RectangleShape; clip = false
+                            shadowElevation = 0f; translationX = 0f
+                            val dy = floatDyPx
                             if (isSwitchFrom) {
-                                translationX = -widthPx * 0.42f * p
-                                val sc = 1f - 0.14f * p
+                                translationY = -dy * 8f / 14f * p
+                                val sc = 1f - 0.06f * p
                                 scaleX = sc; scaleY = sc
-                                alpha = 1f - 0.45f * p
+                                alpha = 1f - 0.4f * p
                             } else {
-                                translationX = widthPx * 0.95f * (1f - p)
-                                val sc = 0.86f + 0.14f * p
+                                translationY = dy * (1f - p)
+                                val sc = 0.88f + 0.12f * p
                                 scaleX = sc; scaleY = sc
-                                alpha = 1f
+                                alpha = 0.6f + 0.4f * p
                             }
                         }
                         isActive && openingId == m.id -> {
@@ -425,11 +548,12 @@ fun HubApp() {
                             // +淡入合成变换，无圆角裁切、无阴影（1.5.9 删旧
                             // 28dp 圆角：圆角处露出主页卡片阴影/深色底，
                             // 像软件四周一圈阴影黑边，首次打开最明显）
-                            val p = openProgress.value
-                            translationX = 0f; translationY = 0f; shadowElevation = 0f
-                            scaleX = 0.70f + 0.30f * p
+                            val p = openProgress.value.coerceIn(0f, 1f)
+                            translationX = 0f; shadowElevation = 0f
+                            translationY = floatDyPx * (1f - p)
+                            scaleX = 0.88f + 0.12f * p
                             scaleY = scaleX
-                            alpha = p.coerceIn(0f, 1f)
+                            alpha = 0.6f + 0.4f * p
                             shape = RectangleShape
                             clip = false
                         }
@@ -468,7 +592,7 @@ fun HubApp() {
         }
 
         // 左边缘右滑回主页（跟手）；预合成/转场中禁用边缘拖动，防中途打断错位
-        if (active != null && !switching && prewarmId == null) {
+        if (active != null && !windowEnabled && !switching && prewarmId == null) {
             Box(Modifier.width(24.dp).fillMaxHeight().zIndex(4f)
                 .pointerInput(active) {
                     detectHorizontalDragGestures(
@@ -484,7 +608,7 @@ fun HubApp() {
         // （状态在 graphicsLayer lambda 里读，不触发快捷条重组），右侧
         // 84dp 透明遮罩吞掉动画期间的点按，防隐形按钮被误触/动画重入；
         // 落定时只是 alpha 回 1，无重建、无位置重置。
-        if (active != null) {
+        if (active != null && !windowEnabled) {
             // 减常驻全屏层（1.5.12）：快捷条只占右侧 84dp，包裹层/防误触
             // 遮罩都收窄到 84dp 宽，不再各建一层全屏合成层；常驻组合与
             // alpha 显隐语义不变，位置/拖动不变。
@@ -510,7 +634,8 @@ fun HubApp() {
 
 @Composable
 private fun HomeScreen(order: List<Int>, locked: Boolean,
-                       vwmsDiag: Boolean, hongxunDiag: Boolean,
+                       vwmsDiag: Boolean, hongxunDiag: Boolean, windowEnabled: Boolean,
+                       onWindowToggle: (Boolean) -> Unit,
                        onVwmsDiag: (Boolean) -> Unit, onHongxunDiag: (Boolean) -> Unit,
                        onOpen: (Int) -> Unit,
                        onMove: (Int, Int) -> Unit, onToggleLock: () -> Unit) {
@@ -578,7 +703,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.5.12 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.5.15 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
@@ -593,6 +718,14 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
                             Text("锁定后隐藏上移/下移按钮防误触", fontSize = 12.sp, color = Color.Gray)
                         }
                         Switch(checked = locked, onCheckedChange = { onToggleLock() })
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("窗口化模式")
+                            Text("默认关闭，打开后四模块小窗口可拖动缩放", fontSize = 12.sp, color = Color.Gray)
+                        }
+                        Switch(checked = windowEnabled, onCheckedChange = onWindowToggle)
                     }
                     Spacer(Modifier.height(14.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
