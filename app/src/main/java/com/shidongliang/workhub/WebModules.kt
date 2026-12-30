@@ -33,6 +33,9 @@ import java.util.Date
 
 /** 网页里共用的填值：真实编辑（execCommand insertText）让 Vue/uni-app 表单模型更新，
  *  只改 value 保存会转圈（iOS 教训）；再派发组件事件兜底。 */
+const val JS_HIDE_TOAST = """
+(function(){if(window.__whHideToast)return;window.__whHideToast=true;var st=document.createElement('style');st.textContent='.van-toast,.uni-toast,.uni-simple-toast,.el-message,.ant-message,.toast,.Toast,[class*="-toast"],[class*="Toast"]{color:transparent!important;background:transparent!important;box-shadow:none!important;pointer-events:none!important}.van-toast *,.uni-toast *,.el-message *,.ant-message *{color:transparent!important;background:transparent!important}';(document.head||document.documentElement).appendChild(st);function hide(){var els=document.querySelectorAll('div,span,p');for(var i=0;i<els.length;i++){var e=els[i],t=(e.textContent||'').replace(/\s+/g,'');if(t==='操作成功'||t==='提交成功'||t==='保存成功'||t==='成功'||t.indexOf('已自动填入')===0||t.indexOf('已填入')===0){var r=e.getBoundingClientRect();if(r.width>0&&r.width<420&&r.height>0&&r.height<160){var box=e;for(var k=0;k<3&&box.parentElement;k++){var pr=box.parentElement.getBoundingClientRect();if(pr.width<460&&pr.height<200)box=box.parentElement;else break;}box.style.setProperty('color','transparent','important');box.style.setProperty('background','transparent','important');box.style.setProperty('box-shadow','none','important');box.style.setProperty('pointer-events','none','important');}}}}hide();try{new MutationObserver(hide).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}})();
+"""
 const val JS_FILL_INTO = """
 function whFillInto(el, v, noBlur){
   try{
@@ -959,7 +962,7 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
             override fun onPageFinished(view: WebView, url: String) {
                 CookieManager.getInstance().flush()
                 val cred = CredentialVault.load(context, "vwms")
-                view.evaluateJavascript(JS_FILL_INTO + JS_ROUTE + JS_GOTO + "window.__whDiagEnabled=${diagEnabledState.value};" + jsLogin("vwms", cred) + VWMS_TAP_JS, null)
+                view.evaluateJavascript(JS_HIDE_TOAST + JS_FILL_INTO + JS_ROUTE + JS_GOTO + "window.__whDiagEnabled=${diagEnabledState.value};" + jsLogin("vwms", cred) + VWMS_TAP_JS, null)
             }
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
                 val scheme = req.url.scheme ?: ""
@@ -1168,7 +1171,7 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
             override fun onPageFinished(view: WebView, url: String) {
                 CookieManager.getInstance().flush()
                 val cred = CredentialVault.load(context, "hongxun")
-                view.evaluateJavascript(JS_FILL_INTO + JS_HX_AUTO + "window.__whDiagEnabled=${diagEnabledState.value};" + jsLogin("hongxun", cred) + HONGXUN_TAP_JS, null)
+                view.evaluateJavascript(JS_HIDE_TOAST + JS_FILL_INTO + JS_HX_AUTO + "window.__whDiagEnabled=${diagEnabledState.value};" + jsLogin("hongxun", cred) + HONGXUN_TAP_JS, null)
             }
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
                 val scheme = req.url.scheme ?: ""
