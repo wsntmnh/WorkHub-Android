@@ -25,6 +25,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -162,10 +165,23 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                 }, ContextCompat.getMainExecutor(ctx))
                 previewView
             }, modifier = Modifier.fillMaxSize())
-            // 取景框
+            // 取景框 + 框外模糊暗化（1.5.16）：框内清晰，框外毛玻璃暗层。
+            // 性能优先：只画一层静态半透明路径（偶奇填充挖掉取景框），
+            // 不做逐帧高斯模糊/截图，低端机不卡；识别区域不变。
             Canvas(Modifier.fillMaxSize()) {
                 val w = size.width * 0.94f; val h = w * 0.52f
                 val left = (size.width - w) / 2; val top = (size.height - h) / 2
+                val outside = Path().apply {
+                    fillType = PathFillType.EvenOdd
+                    addRect(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, size.height))
+                    addRoundRect(androidx.compose.ui.geometry.RoundRect(
+                        left, top, left + w, top + h, CornerRadius(18f, 18f)))
+                }
+                // 暗化层 + 轻微竖向渐变，营造模糊毛玻璃感
+                drawPath(outside, Brush.verticalGradient(
+                    listOf(Color.Black.copy(alpha = 0.62f), Color.Black.copy(alpha = 0.52f))))
+                // 框外再叠一层极淡白雾，弱化框外细节
+                drawPath(outside, Color.White.copy(alpha = 0.06f))
                 drawRoundRect(Color.White, Offset(left, top), Size(w, h),
                     CornerRadius(18f, 18f), style = Stroke(3f))
             }
