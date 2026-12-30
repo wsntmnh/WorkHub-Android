@@ -2,6 +2,7 @@ package com.shidongliang.workhub
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -524,6 +525,12 @@ object WebFreeze {
         java.util.Collections.newSetFromMap(java.util.WeakHashMap<WebView, Boolean>())
     private var frozen = false
     fun register(wv: WebView) { views.add(wv) }
+    fun unregister(wv: WebView) { views.remove(wv) }
+    /** 内存警告清理（1.5.12）：清全部 WebView 内存缓存（不清 Cookie/
+     *  DOM 存储，登录态不变），给系统让出内存防整进程被杀。 */
+    fun clearMemoryCaches() {
+        views.toList().forEach { try { it.clearCache(false) } catch (e: Exception) { } }
+    }
     fun freeze() {
         if (frozen) return
         frozen = true
@@ -533,6 +540,24 @@ object WebFreeze {
         if (!frozen) return
         frozen = false
         try { views.firstOrNull()?.resumeTimers() } catch (e: Exception) { }
+    }
+}
+
+/** 模块被释放时（内存警告清理停靠模块/退出）彻底销毁 WebView（1.5.12）：
+ *  旧版从不 destroy，释放组合后原生 WebView 内存不回收。正常常驻期间
+ *  不触发，页面/登录态不变；释放后下次进入新建并自动登录。 */
+@Composable
+fun DisposeWebViewOnRelease(webView: WebView) {
+    DisposableEffect(webView) {
+        onDispose {
+            WebFreeze.unregister(webView)
+            try {
+                webView.stopLoading()
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                webView.removeAllViews()
+                webView.destroy()
+            } catch (e: Exception) { }
+        }
     }
 }
 
@@ -581,6 +606,7 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
     var chainToken by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
     val webView = remember { makeWebView(context) }
+    DisposeWebViewOnRelease(webView)
     // 桥接/页面回调只建一次，闭包里读 diagEnabled 会拿到首次组合的旧值；
     // 用 updatedState 读当前值。检测关闭时不再写 diagText 状态（1.5.10：
     // 旧版每次点框判定都写状态触发整模块重组，哪怕检测条根本没显示）。
@@ -889,6 +915,7 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
     var scanning by remember { mutableStateOf(false) }
     var diagText by remember { mutableStateOf("鸿讯检测：等待点框/扫码") }
     val webView = remember { makeWebView(context) }
+    DisposeWebViewOnRelease(webView)
     val diagEnabledState = rememberUpdatedState(diagEnabled) // 同上汽：桥接闭包读当前值，关闭时不写状态重组
     fun eval(js: String) { webView.post { webView.evaluateJavascript(js, null) } }
 
@@ -1038,6 +1065,7 @@ const val HONGXUN_TAP_JS = """
 fun YuDiaoModule() {
     val context = LocalContext.current
     val webView = remember { makeWebView(context, desktopUa = true) }
+    DisposeWebViewOnRelease(webView)
     LaunchedEffect(Unit) {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
