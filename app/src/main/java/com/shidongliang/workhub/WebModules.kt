@@ -126,9 +126,12 @@ function whExcludedTap(target, cy){
 """
 
 
-// 鸿讯填入后自动搜索（同步 iOS 1.7.22）：同行「搜索/查询」点一次，
- // 无按钮且搜索/查询形态框发 Enter 一次，再等新出现且关联本次 VIN 的
- // 「确认」点一次；同框同 VIN 2.5 秒去重（扫码/左点共享），不点提交/保存。
+// 鸿讯填入后自动搜索（同步 iOS 1.7.22，1.5.13 补入库/出库任务页）：
+// 同行「搜索/查询」点一次；无按钮时，搜索/查询形态框、入库/出库任务页、
+// 或全页单输入框填完整 VIN 且无提交/保存/确认按钮的页面，发 Enter/confirm
+// 一轮（入库任务页只有一个全宽框、无搜索按钮，旧条件在此页停住）；
+// 再等新出现且关联本次 VIN 的「确认」点一次；
+// 同框同 VIN 2.5 秒去重（扫码/左点共享），不点提交/保存。
 const val JS_HX_AUTO = """
 function whHxDiag(msg){ if(window.__whDiagEnabled){ try{ WhBridge.event('diag:'+msg); }catch(e){} } }
 function whHxAfterFill(target, v){
@@ -175,6 +178,100 @@ function whHxAfterFill(target, v){
     for(var d=0;d<4&&cur;d++){ if(/搜索|查询/.test(whVinHint(cur))) return true; cur=cur.parentElement; }
     return false;
   }
+  function isFullVin(){ return /^[A-HJ-NPR-Z0-9]{17}$/i.test(v); }
+  function rendered(el){
+    if(!el) return false;
+    var r=el.getBoundingClientRect();
+    if(r.width<=0||r.height<=0) return false;
+    try{ var cs=getComputedStyle(el);
+      if(cs.display==='none'||cs.visibility==='hidden') return false; }catch(e){}
+    return true;
+  }
+  // 入库任务/出库任务页：标题、hash title、正文顶部任一命中
+  function taskTitlePage(){
+    var names=['入库任务','出库任务'];
+    if(names.indexOf(norm(document.title||''))>=0) return true;
+    try{ var h=decodeURIComponent(location.hash||'');
+      for(var i=0;i<names.length;i++) if(h.indexOf('title='+names[i])>=0) return true;
+    }catch(e){}
+    var lines=((document.body&&document.body.innerText)||'').split(/\n/)
+      .map(function(x){ return norm(x); }).filter(Boolean);
+    for(var n=0;n<Math.min(lines.length,5);n++)
+      if(names.indexOf(lines[n])>=0) return true;
+    var topLimit=(window.innerHeight||0)*0.18;
+    var els=document.querySelectorAll('div,span,p,h1,h2,h3,header,nav,section,a');
+    for(var j=0;j<els.length;j++){
+      if(names.indexOf(norm(els[j].innerText||els[j].textContent||''))<0) continue;
+      if(!rendered(els[j])) continue;
+      var r=els[j].getBoundingClientRect();
+      if(r.top>=-4&&r.top<=topLimit) return true;
+    }
+    return false;
+  }
+  // 结构判定：全页只有一个可见可用输入框（就是本框）、填完整 17 位 VIN、
+  // 且无可见提交/保存/确认动作按钮（移车待检等多框/有保存操作页不受影响）
+  function singleVinNoAction(){
+    if(!isFullVin()) return false;
+    var inputs=[];
+    document.querySelectorAll('input,textarea').forEach(function(el){
+      if((el.type||'').toLowerCase()==='hidden'||el.disabled||el.readOnly) return;
+      if(rendered(el)) inputs.push(el);
+    });
+    if(inputs.length!==1||inputs[0]!==target) return false;
+    var actions=['提交','保存','确认'], blocked=false;
+    document.querySelectorAll('button,a,[role="button"],div,span,uni-button')
+      .forEach(function(el){
+        if(blocked) return;
+        if(actions.indexOf(norm(el.innerText||el.textContent||''))<0) return;
+        var r=el.getBoundingClientRect();
+        if(r.height>100) return;
+        if(rendered(el)) blocked=true;
+      });
+    return !blocked;
+  }
+  function enterReason(){
+    if(searchLike()) return '搜索框';
+    if(!isFullVin()) return '';
+    if(taskTitlePage()) return '入库/出库任务页';
+    if(singleVinNoAction()) return '单框无动作按钮';
+    return '';
+  }
+  // 发一轮 Enter/confirm：inputmode=none 重新 focus（填值后框已 blur，
+  // 不弹输入法），keydown/keypress/keyup 强制 keyCode/which=13
+  // （KeyboardEvent 构造器传 keyCode 可能被忽略，uni-app @confirm
+  // 若判 keyCode 会收不到），再对输入框及父级派发冒泡 confirm，
+  // 最后 blur 并恢复 inputmode。
+  function fireEnter(){
+    var prevMode=target.getAttribute('inputmode');
+    try{ target.setAttribute('inputmode','none'); }catch(e){}
+    try{ target.focus({preventScroll:true}); }
+    catch(e){ try{ target.focus(); }catch(e2){} }
+    ['keydown','keypress','keyup'].forEach(function(type){
+      var ev;
+      try{ ev=new KeyboardEvent(type,{bubbles:true,cancelable:true,composed:true,
+        key:'Enter',code:'Enter',keyCode:13,which:13,
+        charCode:(type==='keypress'?13:0)}); }
+      catch(e){ ev=document.createEvent('Event'); ev.initEvent(type,true,true); }
+      ['keyCode','which'].forEach(function(prop){
+        try{ Object.defineProperty(ev,prop,{value:13,configurable:true}); }catch(e){}
+      });
+      if(type==='keypress'){
+        try{ Object.defineProperty(ev,'charCode',{value:13,configurable:true}); }catch(e){}
+      }
+      target.dispatchEvent(ev);
+    });
+    var node=target;
+    for(var up=0;up<4&&node;up++){
+      try{ node.dispatchEvent(new CustomEvent('confirm',
+        {bubbles:true,composed:true,detail:{value:v}})); }catch(e){}
+      node=node.parentElement;
+    }
+    try{ target.blur(); }catch(e){}
+    try{
+      if(prevMode===null) target.removeAttribute('inputmode');
+      else target.setAttribute('inputmode',prevMode);
+    }catch(e){}
+  }
   setTimeout(function(){
     if(location.href!==startHref) return;
     if(((target.value||'')+'').toUpperCase()!==v.toUpperCase()) return;
@@ -183,14 +280,13 @@ function whHxAfterFill(target, v){
     if(!dup){
       var btn=findSearch();
       if(btn){ window.__whHxSearchAt=Date.now(); window.__whHxSearchVin=v; window.__whHxSearchEl=target; tap(btn); }
-      else if(searchLike()){
-        window.__whHxSearchAt=Date.now(); window.__whHxSearchVin=v; window.__whHxSearchEl=target;
-        ['keydown','keyup'].forEach(function(type){
-          var ev; try{ ev=new KeyboardEvent(type,{bubbles:true,cancelable:true,key:'Enter',code:'Enter',keyCode:13,which:13}); }
-          catch(e){ ev=document.createEvent('Event'); ev.initEvent(type,true,true); }
-          target.dispatchEvent(ev); });
-        if(target.parentElement){ try{ target.parentElement.dispatchEvent(
-          new CustomEvent('confirm',{bubbles:true,detail:{value:v}})); }catch(e){} }
+      else {
+        var reason=enterReason();
+        if(reason){
+          window.__whHxSearchAt=Date.now(); window.__whHxSearchVin=v; window.__whHxSearchEl=target;
+          whHxDiag('自动确认：发Enter/confirm（'+reason+'）');
+          fireEnter();
+        }
       }
     }
     var waited=0;
