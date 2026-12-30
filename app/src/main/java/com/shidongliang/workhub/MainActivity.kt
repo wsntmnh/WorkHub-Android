@@ -103,6 +103,17 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent { MaterialTheme { HubApp() } }
     }
+    // 内存警告清理（1.5.12）：转发给 Hub 释放停靠模块+清 WebView 内存
+    // 缓存（见 HubApp），避免低内存时点软件整进程被杀闪退。
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        MemoryTrim.onTrim(level)
+    }
+    @Deprecated("Deprecated in Java")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        MemoryTrim.onTrim(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+    }
 }
 
 enum class Screen { Scan, History, Today, Settings, Data, LocationPicker }
@@ -275,7 +286,7 @@ object MlKit {
 }
 
 @Composable
-fun ScannerApp(active: Boolean = true) {
+fun ScannerApp(active: Boolean = true, mountCamera: Boolean = active) {
     val context = LocalContext.current
     val store = remember { RecordStore(context) }
     val settings = remember { Settings(context) }
@@ -291,6 +302,8 @@ fun ScannerApp(active: Boolean = true) {
     fun dbOp(block: () -> Unit) { dbExecutor.execute { try { block() } catch (e: Exception) { } } }
     // 启动加载完成前的记录操作先排队，加载完按序应用到完整列表上，不丢不乱
     val pendingOps = remember { mutableListOf<() -> Unit>() }
+    // 内存警告释放停靠模块时停掉写库线程（1.5.12），重挂载时新建、记录重载
+    DisposableEffect(Unit) { onDispose { try { dbExecutor.shutdown() } catch (e: Exception) { } } }
     fun enqueueRecordOp(op: () -> Unit) { if (loaded) op() else pendingOps.add(op) }
 
     LaunchedEffect(Unit) {
@@ -351,7 +364,7 @@ fun ScannerApp(active: Boolean = true) {
     }
 
     when (screen) {
-        Screen.Scan -> ScanScreen(active = active,
+        Screen.Scan -> ScanScreen(active = active, mountCamera = mountCamera,
             records = records, settings = settings, locationHelper = locationHelper,
             settingsTick = settingsTick,
             onAddRecord = ::addRecord, onRemoveRecord = ::removeRecord, onUpdateDirection = ::updateDirection,
@@ -409,6 +422,9 @@ fun ScannerApp(active: Boolean = true) {
 @Composable
 fun ScanScreen(
     active: Boolean = true,
+    // 相机是否挂载（1.5.12 减常驻）：停靠/回主页时 false，解绑相机释放
+    // 全分辨率预览+分析流，不再整屏常驻占内存；预热/当前时 true 提前绑好。
+    mountCamera: Boolean = active,
     records: List<ScanRecord>, settings: Settings, locationHelper: LocationHelper, settingsTick: Int,
     onAddRecord: (String, String, String, String?) -> String,
     onRemoveRecord: (String) -> Unit,
@@ -454,6 +470,10 @@ fun ScanScreen(
     var cameraReady by remember { mutableStateOf(false) }
     var cameraError by remember { mutableStateOf<String?>(null) }
     var cameraRetry by remember { mutableIntStateOf(0) }
+    // 相机解绑（停靠）后清就绪/错误/手电状态，重挂载走正常启动判定（1.5.12）
+    LaunchedEffect(mountCamera) {
+        if (!mountCamera) { cameraReady = false; cameraError = null; torchOn = false }
+    }
     var minZoomState by remember { mutableFloatStateOf(1f) }
     var maxZoomState by remember { mutableFloatStateOf(1f) }
     var lastConfirmedId by remember { mutableStateOf<String?>(null) }
@@ -728,7 +748,7 @@ fun ScanScreen(
 
     Box(Modifier.fillMaxSize().background(Color.Black)
         .onSizeChanged { holder.viewWidth = it.width; holder.viewHeight = it.height }) {
-        if (hasCameraPermission) {
+        if (hasCameraPermission && mountCamera) {
             key(cameraRetry) {
                 CameraPreview(holder, settings, !active || scanningPaused || previewPhoto != null || showDirectionPicker,
                     onBarcode = { value, format ->
@@ -790,6 +810,9 @@ fun ScanScreen(
                     drawRect(Color.Yellow, topLeft = Offset(p.x - 40, p.y - 40), size = Size(80f, 80f), style = Stroke(3f))
                 }
             }
+        } else if (hasCameraPermission) {
+            // 停靠占位（1.5.12）：相机已解绑，只留黑底，不建预览/叠加层
+            Box(Modifier.fillMaxSize().background(Color.Black))
         } else {
             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("相机没有启动", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
