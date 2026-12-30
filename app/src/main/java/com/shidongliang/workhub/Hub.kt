@@ -155,7 +155,7 @@ fun HubApp() {
     var winMaximized by remember { mutableStateOf<Set<Int>>(emptySet()) }
     fun focusWindow(id: Int) {
         visited = visited + id; winClosed = winClosed - id
-        winZTop++; winZ[id] = winZTop; active = id; dragX = 0f
+        winZTop++; winZ[id] = winZTop; active = id
     }
     // 主页点击打开效果（1.5.2，1.5.4 放慢）：软件界面由小变大、中心放大展开（scale zoom）+淡入，
     // 替代原卡片翻转；主页/快捷条玻璃效果保留。右滑返回不走此动画，
@@ -358,6 +358,7 @@ fun HubApp() {
     val onWindowToggleStable = remember { { v: Boolean ->
         windowEnabled = v; prefs.edit().putBoolean("workhub.window.enabled", v).apply()
         if (v) { active?.let { focusWindow(it) } } else { winClosed = emptySet(); winMaximized = emptySet() }
+        Unit
     } }
 
     BackHandler(enabled = active != null) {
