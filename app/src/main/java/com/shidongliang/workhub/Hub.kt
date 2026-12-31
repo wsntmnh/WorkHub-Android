@@ -143,20 +143,14 @@ fun HubApp() {
     // 检测提示开关（同步 iOS 1.7.26）：默认关闭，独立持久化，主页设置里改
     var vwmsDiag by remember { mutableStateOf(prefs.getBoolean("vwms.diag.enabled", false)) }
     var hongxunDiag by remember { mutableStateOf(prefs.getBoolean("hongxun.diag.enabled", false)) }
-    // 窗口化模式（1.5.15 同步 iOS 1.7.43）：主页设置开关默认关；开后四模块
-    // 小窗口拖标题栏移动/右下角缩放/点标题栏置前/最大化/关闭藏窗（常驻不拆、
-    // 登录保留，主页在底下点卡片重开）；关恢复全屏+右滑返回。相机只聚焦窗口跑。
-    var windowEnabled by remember { mutableStateOf(prefs.getBoolean("workhub.window.enabled", false)) }
-    val winOrigin = remember { mutableStateMapOf<Int, Offset>() } // dp
-    val winSize = remember { mutableStateMapOf<Int, Size>() } // dp
-    val winZ = remember { mutableStateMapOf<Int, Int>() }
-    var winZTop by remember { mutableIntStateOf(0) }
-    var winClosed by remember { mutableStateOf<Set<Int>>(emptySet()) }
-    var winMaximized by remember { mutableStateOf<Set<Int>>(emptySet()) }
-    fun focusWindow(id: Int) {
-        visited = visited + id; winClosed = winClosed - id
-        winZTop++; winZ[id] = winZTop; active = id
-    }
+    // 多任务形态（1.5.18 同步 iOS 1.7.47-1.7.48）：默认打开（新存储键，
+    // 旧窗口化/默认关状态不沿用）；软件里往右滑显示左边缩略图栏、主窗口
+    // 缩小圆角，点任一软件切换并恢复全屏正常大小、栏收起；只做左边，
+    // 无底部 Dock，不常驻占宽。设置里可关，关后恢复右滑回主页并记住。
+    // 窗口化模式已删除（开关/小窗口拖动缩放/置前/最大化/关闭藏窗全删）。
+    var multitaskEnabled by remember {
+        mutableStateOf(prefs.getBoolean("workhub.multitask.enabled.v2", true)) }
+    var railOpen by remember { mutableStateOf(false) }
     // 主页点击打开效果（1.5.2，1.5.4 放慢）：软件界面由小变大、中心放大展开（scale zoom）+淡入，
     // 替代原卡片翻转；主页/快捷条玻璃效果保留。右滑返回不走此动画，
     // 快捷条切换走下面的多任务卡片叠放转场（1.5.8，替代 1.5.7 立方体）。
@@ -215,7 +209,7 @@ fun HubApp() {
         if (level == 10 || level == 15 || level == 60 || level == 80)
             WebFreeze.clearMemoryCaches()
         if ((level == 15 || level == 60 || level == 80) &&
-            !switching && openingId == null && prewarmId == null && !windowEnabled) {
+            !switching && openingId == null && prewarmId == null) {
             val keep = active?.let { setOf(it) } ?: emptySet()
             if (visited != keep) visited = keep
         }
@@ -233,7 +227,6 @@ fun HubApp() {
         // 滑入放大叠上，约 0.52 秒。
         // 转场/预合成中忽略重复切换，防连点错位；同步锁在点击当帧置位，
         // 不等协程（旧版协程跑起来前连点会 launch 两个转场互相覆盖）。
-        if (windowEnabled) { focusWindow(id); return }
         val from = active
         if (switchInFlight[0] || switching || prewarmId != null || from == id) return
         // 只在真有打开动画在跑时才取消/复位：旧版每次切换都无条件
@@ -297,7 +290,6 @@ fun HubApp() {
         }
     }
     fun openWithZoom(id: Int) {
-        if (windowEnabled) { focusWindow(id); return }
         if (openingId != null || active != null) return
         cancelSwitch()
         openingId = id // 先占位防重复点按，起始帧就绪后再切入（同步 iOS 先置小而透明再展开）
@@ -355,19 +347,21 @@ fun HubApp() {
     val onHongxunScanHandled = remember { { if (scanRequest == 3) scanRequest = null } }
     val onSideScan = remember { { scanRequest = active } }
     val onSideSwitch = remember { { id: Int -> open(id) } }
-    val onWindowToggleStable = remember { { v: Boolean ->
-        windowEnabled = v; prefs.edit().putBoolean("workhub.window.enabled", v).apply()
-        if (v) { active?.let { focusWindow(it) } } else { winClosed = emptySet(); winMaximized = emptySet() }
+    val onMultitaskToggleStable = remember { { v: Boolean ->
+        multitaskEnabled = v
+        prefs.edit().putBoolean("workhub.multitask.enabled.v2", v).apply()
+        if (!v) { railOpen = false; dragX = 0f }
+        Unit
+    } }
+    // 左栏点选：点主页回主页；点软件切换并恢复全屏（栏收起、位移清零）
+    val onRailPickStable = remember { { id: Int? ->
+        railOpen = false
+        if (id == null) goHome() else if (id == active) dragX = 0f else open(id)
         Unit
     } }
 
     BackHandler(enabled = active != null) {
-        if (windowEnabled) {
-            val cur = active!!
-            winClosed = winClosed + cur
-            active = winZ.entries.filter { it.key !in winClosed && it.key in visited }
-                .maxByOrNull { it.value }?.key
-        } else goHome()
+        if (railOpen) { railOpen = false; dragX = 0f } else goHome()
     }
 
     // 转场中根背景直接深色衬托两屏明暗，不再叠一层全屏衬底（少一层 overdraw）
@@ -381,17 +375,17 @@ fun HubApp() {
         // 拖动不触发重组）。
         Box(Modifier.fillMaxSize().graphicsLayer {
             alpha = when {
-                windowEnabled -> 1f
                 switching || prewarmId != null -> 0f
                 openingId != null && active != null ->
                     1f - openProgress.value.coerceIn(0f, 1f)
-                active != null && dragX == 0f -> 0f
+                // 多任务左栏露出时底下是深色栏背景，不透出主页
+                active != null && (dragX == 0f || multitaskEnabled) -> 0f
                 else -> 1f
             }
         }) {
         HomeScreen(order, locked,
-            vwmsDiag, hongxunDiag, windowEnabled,
-            onWindowToggle = onWindowToggleStable,
+            vwmsDiag, hongxunDiag, multitaskEnabled,
+            onMultitaskToggle = onMultitaskToggleStable,
             onVwmsDiag = onVwmsDiagStable,
             onHongxunDiag = onHongxunDiagStable,
             onOpen = onOpenStable,
@@ -417,96 +411,6 @@ fun HubApp() {
             // 整体移到屏外，不再套全屏 graphicsLayer（alpha=0 也要建一整
             // 屏离屏层参与合成）也不垫全屏白底，只保留偏移定位；组合与
             // WebView/页面状态常驻不变。当前/转场/预热模块照旧走图层动画。
-            if (windowEnabled) {
-                if (m.id !in winClosed) {
-                    val density = LocalDensity.current
-                    val scrW = LocalConfiguration.current.screenWidthDp.toFloat()
-                    val scrH = LocalConfiguration.current.screenHeightDp.toFloat()
-                    val maximized = m.id in winMaximized
-                    val origin = if (maximized) Offset(0f, 0f)
-                        else winOrigin[m.id] ?: Offset(16f + m.id * 18f, 90f + m.id * 36f)
-                    val size = if (maximized) Size(scrW, scrH)
-                        else winSize[m.id] ?: Size((scrW - 32f).coerceAtLeast(240f),
-                            (scrH - 220f).coerceIn(320f, 620f))
-                    Box(Modifier.offset { IntOffset(
-                            with(density) { origin.x.dp.roundToPx() },
-                            with(density) { origin.y.dp.roundToPx() }) }
-                        .size(size.width.dp, size.height.dp)
-                        .zIndex(3f + (winZ[m.id] ?: 0))
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color.White)
-                        .border(1.dp, if (isActive) m.color else Color.LightGray,
-                            RoundedCornerShape(16.dp))) {
-                        Column(Modifier.fillMaxSize()) {
-                            Row(Modifier.fillMaxWidth().height(40.dp)
-                                .background(m.color.copy(alpha = if (isActive) 0.18f else 0.08f))
-                                .pointerInput(m.id, maximized) {
-                                    detectDragGestures { change, drag ->
-                                        change.consume(); focusWindow(m.id)
-                                        if (!maximized) {
-                                            val cur = winOrigin[m.id] ?: origin
-                                            winOrigin[m.id] = Offset(
-                                                (cur.x + drag.x / density.density)
-                                                    .coerceIn(0f, (scrW - 120f).coerceAtLeast(0f)),
-                                                (cur.y + drag.y / density.density)
-                                                    .coerceIn(0f, (scrH - 80f).coerceAtLeast(0f)))
-                                        }
-                                    }
-                                }
-                                .clickable { focusWindow(m.id) }
-                                .padding(start = 12.dp, end = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Text(m.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.weight(1f))
-                                IconButton(onClick = {
-                                    focusWindow(m.id)
-                                    winMaximized = if (maximized) winMaximized - m.id
-                                        else winMaximized + m.id
-                                }, modifier = Modifier.size(36.dp)) {
-                                    Icon(if (maximized) Icons.Filled.FullscreenExit
-                                        else Icons.Filled.Fullscreen,
-                                        contentDescription = "最大化", modifier = Modifier.size(18.dp))
-                                }
-                                IconButton(onClick = {
-                                    winClosed = winClosed + m.id
-                                    if (active == m.id) active = winZ.entries
-                                        .filter { it.key !in winClosed && it.key in visited }
-                                        .maxByOrNull { it.value }?.key
-                                }, modifier = Modifier.size(36.dp)) {
-                                    Icon(Icons.Filled.Close, contentDescription = "关闭窗口",
-                                        modifier = Modifier.size(18.dp))
-                                }
-                            }
-                            Box(Modifier.weight(1f).fillMaxWidth()) {
-                                when (m.id) {
-                                    0 -> VwmsModule(active = isActive, diagEnabled = vwmsDiag,
-                                        scanSignal = scanRequest == 0, onScanHandled = onVwmsScanHandled)
-                                    1 -> ScannerApp(active = isActive, mountCamera = isActive)
-                                    2 -> YuDiaoModule()
-                                    3 -> HongXunModule(active = isActive, diagEnabled = hongxunDiag,
-                                        scanSignal = scanRequest == 3, onScanHandled = onHongxunScanHandled)
-                                }
-                            }
-                        }
-                        if (!maximized) Box(Modifier.align(Alignment.BottomEnd).size(32.dp)
-                            .pointerInput(m.id) {
-                                detectDragGestures { change, drag ->
-                                    change.consume(); focusWindow(m.id)
-                                    val cur = winSize[m.id] ?: size
-                                    winSize[m.id] = Size(
-                                        (cur.width + drag.x / density.density)
-                                            .coerceIn(240f, scrW),
-                                        (cur.height + drag.y / density.density)
-                                            .coerceIn(320f, scrH))
-                                }
-                            }, contentAlignment = Alignment.Center) {
-                            Icon(Icons.Filled.OpenInFull, contentDescription = "缩放窗口",
-                                tint = Color.Gray, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                }
-                continue
-            }
             val parked = !isActive && !isSwitchFrom && !isPrewarm
             val moduleModifier = Modifier.fillMaxSize()
                 .zIndex(when { isActive -> 3f; isSwitchFrom || isPrewarm -> 2f; else -> 1f })
@@ -558,6 +462,16 @@ fun HubApp() {
                             shape = RectangleShape
                             clip = false
                         }
+                        isActive && multitaskEnabled && (railOpen || dragX > 0f) -> {
+                            // 多任务形态：右滑/左栏打开时主窗口缩小圆角，
+                            // 左边露出缩略图栏；点软件后 dragX 清零恢复全屏
+                            val p = (dragX / (widthPx * 0.62f)).coerceIn(0f, 1f)
+                            translationX = 0f; translationY = 0f
+                            val sc = 1f - 0.14f * p
+                            scaleX = sc; scaleY = sc
+                            shape = cardShape; clip = p > 0f
+                            shadowElevation = 0f; alpha = 1f
+                        }
                         else -> {
                             // 全属性复位（graphicsLayer 未赋值属性保留旧值，
                             // 退后旧卡的缩放/位移/圆角不复位会残留到下次打开）；
@@ -592,14 +506,43 @@ fun HubApp() {
             }
         }
 
-        // 左边缘右滑回主页（跟手）；预合成/转场中禁用边缘拖动，防中途打断错位
-        if (active != null && !windowEnabled && !switching && prewarmId == null) {
+        // 多任务左栏（1.5.18）：右滑露出时在主窗口底下显示，点软件恢复全屏
+        if (active != null && multitaskEnabled && (railOpen || dragX > 0f)) {
+            Box(Modifier.fillMaxSize().zIndex(2.5f).background(Color(0xFF1C2433))) {
+                Column(Modifier.width(84.dp).fillMaxHeight()
+                    .padding(top = 48.dp, start = 8.dp, end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    RailItem("主页", Icons.Filled.Home, Color(0xFF64748B), false) {
+                        onRailPickStable(null) }
+                    for (m in HUB_MODULES) {
+                        RailItem(m.title, m.icon, m.color, active == m.id) {
+                            onRailPickStable(m.id) }
+                    }
+                }
+            }
+            if (railOpen) {
+                // 点主窗口收起左栏不切换
+                Box(Modifier.fillMaxSize().padding(start = 84.dp).zIndex(4.5f)
+                    .clickable { railOpen = false; dragX = 0f })
+            }
+        }
+        // 左边缘右滑：多任务开=显示左边栏（滑不够回弹）；关=回主页（跟手）
+        if (active != null && !switching && prewarmId == null && !railOpen) {
             Box(Modifier.width(24.dp).fillMaxHeight().zIndex(4f)
-                .pointerInput(active) {
+                .pointerInput(active, multitaskEnabled) {
                     detectHorizontalDragGestures(
-                        onDragEnd = { if (dragX > widthPx / 3) goHome() else dragX = 0f },
-                        onDragCancel = { dragX = 0f }
-                    ) { _, amount -> dragX = (dragX + amount).coerceIn(0f, widthPx) }
+                        onDragEnd = {
+                            if (multitaskEnabled) {
+                                if (dragX > widthPx / 5) {
+                                    railOpen = true; dragX = widthPx * 0.62f
+                                } else dragX = 0f
+                            } else if (dragX > widthPx / 3) goHome() else dragX = 0f
+                        },
+                        onDragCancel = { if (!railOpen) dragX = 0f }
+                    ) { _, amount ->
+                        dragX = (dragX + amount).coerceIn(0f,
+                            if (multitaskEnabled) widthPx * 0.62f else widthPx)
+                    }
                 })
         }
         // 快捷条常驻组合（1.5.10 显隐修正）：旧版预热/转场/打开展开中
@@ -609,7 +552,7 @@ fun HubApp() {
         // （状态在 graphicsLayer lambda 里读，不触发快捷条重组），右侧
         // 84dp 透明遮罩吞掉动画期间的点按，防隐形按钮被误触/动画重入；
         // 落定时只是 alpha 回 1，无重建、无位置重置。
-        if (active != null && !windowEnabled) {
+        if (active != null && !railOpen) {
             // 减常驻全屏层（1.5.12）：快捷条只占右侧 84dp，包裹层/防误触
             // 遮罩都收窄到 84dp 宽，不再各建一层全屏合成层；常驻组合与
             // alpha 显隐语义不变，位置/拖动不变。
@@ -634,9 +577,27 @@ fun HubApp() {
 }
 
 @Composable
+private fun RailItem(title: String, icon: ImageVector, color: Color,
+                     selected: Boolean, onClick: () -> Unit) {
+    Column(Modifier.fillMaxWidth().height(86.dp)
+        .clip(RoundedCornerShape(12.dp))
+        .background(Color.White)
+        .border(if (selected) 3.dp else 0.dp,
+            if (selected) color else Color.Transparent, RoundedCornerShape(12.dp))
+        .clickable { onClick() }
+        .padding(6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center) {
+        Icon(icon, contentDescription = title, tint = color, modifier = Modifier.size(26.dp))
+        Spacer(Modifier.height(4.dp))
+        Text(title, fontSize = 11.sp, color = Color(0xFF222222), maxLines = 1)
+    }
+}
+
+@Composable
 private fun HomeScreen(order: List<Int>, locked: Boolean,
-                       vwmsDiag: Boolean, hongxunDiag: Boolean, windowEnabled: Boolean,
-                       onWindowToggle: (Boolean) -> Unit,
+                       vwmsDiag: Boolean, hongxunDiag: Boolean, multitaskEnabled: Boolean,
+                       onMultitaskToggle: (Boolean) -> Unit,
                        onVwmsDiag: (Boolean) -> Unit, onHongxunDiag: (Boolean) -> Unit,
                        onOpen: (Int) -> Unit,
                        onMove: (Int, Int) -> Unit, onToggleLock: () -> Unit) {
@@ -704,7 +665,7 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
             }
         }
         Spacer(Modifier.weight(1f))
-        Text("仓储工作台安卓 1.5.15 正式版", color = Color.Gray, fontSize = 12.sp,
+        Text("仓储工作台安卓 1.5.18 正式版", color = Color.Gray, fontSize = 12.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
         Spacer(Modifier.height(12.dp))
     }
@@ -723,10 +684,10 @@ private fun HomeScreen(order: List<Int>, locked: Boolean,
                     Spacer(Modifier.height(14.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("窗口化模式")
-                            Text("默认关闭，打开后四模块小窗口可拖动缩放", fontSize = 12.sp, color = Color.Gray)
+                            Text("多任务形态")
+                            Text("默认打开，右滑显示左边栏，点软件恢复全屏", fontSize = 12.sp, color = Color.Gray)
                         }
-                        Switch(checked = windowEnabled, onCheckedChange = onWindowToggle)
+                        Switch(checked = multitaskEnabled, onCheckedChange = onMultitaskToggle)
                     }
                     Spacer(Modifier.height(14.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
