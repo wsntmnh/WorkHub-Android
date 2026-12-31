@@ -46,7 +46,8 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.concurrent.Executors
 
-/** 原生扫码层（上汽/鸿讯共用）：先二维码，再条码，最后 OCR 钢印（两帧一致 + 校验位）。 */
+/** 原生扫码层（上汽/鸿讯共用）：先二维码，再条码，最后 OCR 钢印（两帧一致 + 校验位）。
+ *  只识别车架号（1.5.18）：非 VIN 二维码/条形码忽略继续扫，同帧有 VIN 码仍认 VIN。 */
 @Composable
 fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
     val context = LocalContext.current
@@ -111,8 +112,8 @@ fun NativeScanOverlay(onCancel: () -> Unit, onResult: (String) -> Unit) {
                         val image = InputImage.fromMediaImage(media, proxy.imageInfo.rotationDegrees)
                         fun accept(codes: List<Barcode>): Boolean {
                             for (code in codes) {
-                                val vin = code.rawValue?.let { Vin.vinInText(it) }
-                                if (vin != null && Vin.incompleteReason(vin) == null &&
+                                val vin = code.rawValue?.let { Vin.vinFromScannedCode(it) }
+                                if (vin != null &&
                                     done.compareAndSet(false, true)) {
                                     onResult(vin); return true
                                 }
