@@ -985,6 +985,8 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
         }
         if (scanning) {
             NativeScanOverlay(onCancel = { scanning = false }) { vin ->
+                // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
+                if (Vin.incompleteReason(vin) != null) return@NativeScanOverlay
                 scanning = false
                 val nowMs = System.currentTimeMillis()
                 if (vin == lastScanRef[0] && nowMs - (lastScanRef[1] as Long) < 3000) return@NativeScanOverlay
@@ -1188,6 +1190,8 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
         if (diagEnabled) DiagStrip(diagText)
         if (scanning) {
             NativeScanOverlay(onCancel = { scanning = false }) { vin ->
+                // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
+                if (Vin.incompleteReason(vin) != null) return@NativeScanOverlay
                 scanning = false
                 saveWarehouseRecord(context, "鸿讯物流", vin)
                 eval("""(function(){ $JS_FILL_INTO $JS_HX_AUTO
