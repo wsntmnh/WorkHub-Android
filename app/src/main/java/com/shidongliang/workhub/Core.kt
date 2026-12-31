@@ -82,6 +82,21 @@ object Vin {
         }
         return first
     }
+    /** 扫码只认车架号（1.5.18 同步 iOS 1.7.49）：二维码/条形码内容是
+     *  17 位 VIN 且校验位正确才接受；带 VIN:/空格/括号等噪声时提取出的
+     *  17 位须校验位正确才接受，只返回提取出的 VIN。其它码返回 null，
+     *  调用方忽略继续扫，不返回/不填入/不关扫码页。 */
+    fun vinFromScannedCode(content: String): String? {
+        vinString(content)?.let { return if (isValidCheckDigit(it)) it else null }
+        val cleaned = content.uppercase().filter { it in 'A'..'Z' || it in '0'..'9' }
+        if (cleaned.length < 17) return null
+        for (start in 0..cleaned.length - 17) {
+            val cand = cleaned.substring(start, start + 17)
+            if (cand.any { it in "IOQ" }) continue
+            if (isValidCheckDigit(cand)) return cand
+        }
+        return null
+    }
     /** 「仅 L 开头」模式的完整校验：L 开头 + 17 位 + 校验位正确，缺一不可 */
     fun isValidLStartVin(vin: String): Boolean =
         vin.startsWith("L") && incompleteReason(vin) == null
