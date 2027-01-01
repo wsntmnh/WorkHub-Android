@@ -223,7 +223,16 @@ function whHxInboundConfirmOpen(){
     var t=((els[i].innerText||els[i].textContent||'')+'').replace(/\s+/g,'');
     if(!(t in need)) continue;
     var r=els[i].getBoundingClientRect();
-    if(r.width>0&&r.height>0) need[t]=1;
+    // 1.5.24：须真可见（在视口内、非透明）才算弹窗打开。uni 弹窗常
+    // 预渲染在 DOM 里靠 opacity/位移隐藏，只看宽高会把隐藏弹窗误判
+    // 成已打开，入库任务页填完 VIN 被守卫挡住不自动确认。
+    if(r.width<=0||r.height<=0) continue;
+    if(r.bottom<=0||r.top>=(window.innerHeight||0)
+       ||r.right<=0||r.left>=(window.innerWidth||0)) continue;
+    try{ var cs=getComputedStyle(els[i]);
+      if(cs.display==='none'||cs.visibility==='hidden'
+         ||parseFloat(cs.opacity||'1')===0) continue; }catch(e){}
+    need[t]=1;
   }
   return need['入库确认']&&need['实际库位']&&need['确认入库'];
 }
@@ -277,25 +286,39 @@ function whHxAfterFill(target, v){
     if(!el) return false;
     var r=el.getBoundingClientRect();
     if(r.width<=0||r.height<=0) return false;
+    // 1.5.24：视口外/透明的预渲染元素不算可见（隐藏弹窗里的
+    // 提交/保存/确认按钮曾误挡单框判定，填完不发 Enter）
+    if(r.bottom<=0||r.top>=(window.innerHeight||0)
+       ||r.right<=0||r.left>=(window.innerWidth||0)) return false;
     try{ var cs=getComputedStyle(el);
-      if(cs.display==='none'||cs.visibility==='hidden') return false; }catch(e){}
+      if(cs.display==='none'||cs.visibility==='hidden'
+         ||parseFloat(cs.opacity||'1')===0) return false; }catch(e){}
     return true;
   }
   // 入库任务/出库任务页：标题、hash title、正文顶部任一命中
   function taskTitlePage(){
     var names=['入库任务','出库任务'];
-    if(names.indexOf(norm(document.title||''))>=0) return true;
+    // 1.5.24 放宽：标题/hash/正文顶部含任务名即算（旧版须整行全等，
+    // 顶栏带返回箭头/副标题或正文前几行有其它文字时认不出任务页，
+    // 填完完整 VIN 停住不自动确认）
+    var dt=norm(document.title||'');
+    for(var a=0;a<names.length;a++) if(dt.indexOf(names[a])>=0) return true;
     try{ var h=decodeURIComponent(location.hash||'');
-      for(var i=0;i<names.length;i++) if(h.indexOf('title='+names[i])>=0) return true;
+      for(var i=0;i<names.length;i++) if(h.indexOf(names[i])>=0) return true;
     }catch(e){}
     var lines=((document.body&&document.body.innerText)||'').split(/\n/)
       .map(function(x){ return norm(x); }).filter(Boolean);
-    for(var n=0;n<Math.min(lines.length,5);n++)
-      if(names.indexOf(lines[n])>=0) return true;
-    var topLimit=(window.innerHeight||0)*0.18;
+    for(var n=0;n<Math.min(lines.length,12);n++)
+      for(var b=0;b<names.length;b++)
+        if(lines[n].length<=24&&lines[n].indexOf(names[b])>=0) return true;
+    var topLimit=(window.innerHeight||0)*0.25;
     var els=document.querySelectorAll('div,span,p,h1,h2,h3,header,nav,section,a');
     for(var j=0;j<els.length;j++){
-      if(names.indexOf(norm(els[j].innerText||els[j].textContent||''))<0) continue;
+      var et=norm(els[j].innerText||els[j].textContent||'');
+      if(et.length>24) continue;
+      var hit=false;
+      for(var c=0;c<names.length;c++) if(et.indexOf(names[c])>=0) hit=true;
+      if(!hit) continue;
       if(!rendered(els[j])) continue;
       var r=els[j].getBoundingClientRect();
       if(r.top>=-4&&r.top<=topLimit) return true;
@@ -312,7 +335,9 @@ function whHxAfterFill(target, v){
       if(rendered(el)) inputs.push(el);
     });
     if(inputs.length!==1||inputs[0]!==target) return false;
-    var actions=['提交','保存','确认'], blocked=false;
+    // 1.5.24：「确认」不再挡 Enter（新确认轮询只点填入后新出现的，
+    // 永不点确认入库/提交/保存）；只剩提交/保存挡（操作页防误提交）
+    var actions=['提交','保存'], blocked=false;
     document.querySelectorAll('button,a,[role="button"],div,span,uni-button')
       .forEach(function(el){
         if(blocked) return;
@@ -369,7 +394,14 @@ function whHxAfterFill(target, v){
   setTimeout(function(){
     if(whHxInboundConfirmOpen()) return; // 弹窗已开：停链，不搜索不弹提示
     if(location.href!==startHref) return;
-    if(((target.value||'')+'').toUpperCase()!==v.toUpperCase()) return;
+    if(((target.value||'')+'').toUpperCase()!==v.toUpperCase()){
+      // 1.5.24：填入后网页模型把值回滚/清空时补填一次再确认，
+      // 旧版直接放弃整条自动确认链；框里已是另一完整 VIN 则不覆盖
+      var cur=((target.value||'')+'').replace(/\s+/g,'');
+      if(cur.length>=17) return;
+      if(typeof whFillInto==='function') whFillInto(target, v);
+      if(((target.value||'')+'').toUpperCase()!==v.toUpperCase()) return;
+    }
     var dup=(window.__whHxSearchEl===target&&window.__whHxSearchVin===v
              &&Date.now()-(window.__whHxSearchAt||0)<2500);
     if(!dup){
@@ -1340,6 +1372,27 @@ const val HONGXUN_TAP_JS = """
   }
   var touchStartAt=0;
   document.addEventListener('touchstart', function(){ touchStartAt=Date.now(); }, true);
+  // 手动输入/粘贴完整 VIN 后自动确认（1.5.24 补）：旧版只有扫码填入
+  // 与左侧点填走 whHxAfterFill，手输满 17 位没有任何触发。只认真实
+  // 输入事件（程序填入的合成 input 不触发，不与扫码/左点重复），
+  // 真 VIN 框、非登录页、非库位框，停输 600ms 后走原自动链一次
+  // （搜索/Enter/新确认，去重与入库确认弹窗守卫都在 whHxAfterFill）。
+  var manualTimer=0;
+  document.addEventListener('input', function(e){
+    if(!e || !e.isTrusted) return;
+    var el=e.target;
+    if(!el || !whIsVinInput(el)) return;
+    if(document.querySelector('input[type=password]')) return;
+    var val=((el.value||'')+'').replace(/\s+/g,'').toUpperCase();
+    if(!/^[A-HJ-NPR-Z0-9]{17}$/.test(val)) return;
+    var r=el.getBoundingClientRect();
+    if(whHxExcludedTap(el, (r.top+r.bottom)/2)) return;
+    clearTimeout(manualTimer);
+    manualTimer=setTimeout(function(){
+      if(((el.value||'')+'').replace(/\s+/g,'').toUpperCase()!==val) return;
+      if(typeof whHxAfterFill==='function') whHxAfterFill(el, val);
+    }, 600);
+  }, true);
   document.addEventListener('touchend', function(e){
     if(e && !e.isTrusted) return;
     if(Date.now()-touchStartAt>600) return;
@@ -2775,13 +2828,22 @@ private fun captureWarehousePage(webView: WebView, known: List<String>,
       }
       return '';
     })()"""
+    // 1.5.24：页面名只是记记录，填入不能被它卡住。1.5.20 起扫码填入
+    // 改成等抓页面名回调才走，回调迟迟不回（网页 JS 忙/被暂停）时
+    // 填入与自动确认整条链都不动；800ms 超时按未知页面先填。
+    var delivered = false
+    fun deliver(page: String) {
+        if (delivered) return
+        delivered = true
+        onPage(if (page.isEmpty()) "未知页面" else page)
+    }
     try {
+        webView.postDelayed({ deliver("") }, 800)
         webView.evaluateJavascript(js) { result ->
-            val page = unquoteJsString(result)
-            onPage(if (page.isEmpty()) "未知页面" else page)
+            deliver(unquoteJsString(result))
         }
     } catch (e: Exception) {
-        onPage("未知页面")
+        deliver("")
     }
 }
 
