@@ -783,6 +783,7 @@ fun makeWebView(context: Context, desktopUa: Boolean = false): WebView {
 fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) {
     val context = LocalContext.current
     var scanning by remember { mutableStateOf(false) }
+    var pendingDuplicate by remember { mutableStateOf<PendingDuplicate?>(null) }
     var showShortcuts by remember { mutableStateOf(false) }
     var showRecords by remember { mutableStateOf(false) }
     val pendingChainRef = remember { arrayOfNulls<String>(1) } // 入库驳运/下线驳运（普通引用，避免状态捕获竞态）
@@ -943,6 +944,65 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
         }
     }
 
+    // 上汽扫码原流程（1.5.20 抽出）：无重复或重复弹框确认后才走这里；
+    // 取消重复弹框不会调用，等于不填入。page 为扫码时所在页面名。
+    val proceedVwmsScan = proceed@{ vin: String, page: String ->
+        // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
+        if (Vin.incompleteReason(vin) != null) return@proceed
+        scanning = false
+        val nowMs = System.currentTimeMillis()
+        if (vin == lastScanRef[0] && nowMs - (lastScanRef[1] as Long) < 3000) return@proceed
+        lastScanRef[0] = vin; lastScanRef[1] = nowMs
+        chainToken++
+        vinBlockedRef[0] = null
+        val myToken = chainToken
+        val myVin6 = vin.takeLast(6)
+        lastVin6 = myVin6
+        saveWarehouseRecord(context, "上汽仓储", vin, page)
+        // 当前在入库扫描/下线扫描页则成功后进对应驳运（轮询成功提示含后6位）
+        eval("""(function(){ $JS_FILL_INTO $JS_ROUTE var t=document.body.innerText||'';
+          var lines=t.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean);
+          var rel=[]; for(var n=0;n<lines.length;n++) if(lines[n].indexOf('扫描成功')>=0) rel.push(lines.slice(n,n+8).join('|'));
+          window.__whSig=rel.join('||');
+          document.querySelectorAll('div,span,p,li,td,section').forEach(function(el){
+            var et=(el.innerText||'').replace(/\s+/g,'');
+            if(et.indexOf('扫描成功')<0||et.length>240) return;
+            var childHas=false;
+            for(var ch=0;ch<el.children.length;ch++) if(((el.children[ch].innerText||'').replace(/\s+/g,'')).indexOf('扫描成功')>=0) childHas=true;
+            if(!childHas) el.setAttribute('data-wh-old','1');});
+          var hp=whHashPage().page;
+          WhBridge.event(hp==='下线扫描'?'offline':(hp==='入库扫描'?'inbound':
+            (t.indexOf('下线扫描')>=0?'offline':(t.indexOf('入库扫描')>=0?'inbound':'other'))));
+        })();""")
+        Toast.makeText(context, "识别成功 "+myVin6, Toast.LENGTH_SHORT).show()
+        fillAndConfirm(vin, myToken, "scan")
+        scope.launch {
+            // 轮询成功提示最多 12 秒，成功后退管理再进驳运自动填
+            val pollStart = System.currentTimeMillis()
+            var done = false
+            repeat(20) {
+                if (!done) {
+                    delay(500)
+                    var success = false
+                    // 成功三路（对齐 iOS）：签名变化含本次VIN6 / 出现未标记新成功元素 /
+                    // 同签名含VIN6且已等≥4秒（同车重扫页面不重渲染兜底）
+                    webView.evaluateJavascript(
+                        "(function(){ $JS_FILL_INTO $JS_ROUTE var res=whResultSig(); var resChanged=window.__whResultBase!==undefined && res!==window.__whResultBase && res.toUpperCase().indexOf('$myVin6')>=0; var t=document.body.innerText||''; var succ=t.indexOf('扫描成功')>=0 && t.toUpperCase().indexOf('$myVin6')>=0; return resChanged || succ; })();"
+                    ) { r -> success = r == "true" }
+                    delay(200)
+                    if (success && pendingChainRef[0] != null && myToken == chainToken && vinBlockedRef[0] == null) {
+                        done = true
+                        val parent = if (pendingChainRef[0] == "下线驳运") "下线管理" else "入库管理"
+                        val child = pendingChainRef[0]!!
+                        pendingChainRef[0] = null
+                        gotoShortcut(parent, child, myToken) { if (myToken == chainToken && vinBlockedRef[0] == null) fillAndConfirm(vin, myToken, "transfer") }
+                    }
+                }
+            }
+            // 无成功不强制跳转（对齐iOS）
+        }
+    }
+
     LaunchedEffect(Unit) {
         webView.addJavascriptInterface(WhBridge(context, "vwms",
             onScan = { scanning = true
@@ -998,59 +1058,22 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
                 // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
                 if (Vin.incompleteReason(vin) != null) return@NativeScanOverlay
                 scanning = false
-                val nowMs = System.currentTimeMillis()
-                if (vin == lastScanRef[0] && nowMs - (lastScanRef[1] as Long) < 3000) return@NativeScanOverlay
-                lastScanRef[0] = vin; lastScanRef[1] = nowMs
-                chainToken++
-                vinBlockedRef[0] = null
-                val myToken = chainToken
-                val myVin6 = vin.takeLast(6)
-                lastVin6 = myVin6
-                saveWarehouseRecord(context, "上汽仓储", vin)
-                // 当前在入库扫描/下线扫描页则成功后进对应驳运（轮询成功提示含后6位）
-                eval("""(function(){ $JS_FILL_INTO $JS_ROUTE var t=document.body.innerText||'';
-                  var lines=t.split(/\r?\n/).map(function(x){return x.trim();}).filter(Boolean);
-                  var rel=[]; for(var n=0;n<lines.length;n++) if(lines[n].indexOf('扫描成功')>=0) rel.push(lines.slice(n,n+8).join('|'));
-                  window.__whSig=rel.join('||');
-                  document.querySelectorAll('div,span,p,li,td,section').forEach(function(el){
-                    var et=(el.innerText||'').replace(/\s+/g,'');
-                    if(et.indexOf('扫描成功')<0||et.length>240) return;
-                    var childHas=false;
-                    for(var ch=0;ch<el.children.length;ch++) if(((el.children[ch].innerText||'').replace(/\s+/g,'')).indexOf('扫描成功')>=0) childHas=true;
-                    if(!childHas) el.setAttribute('data-wh-old','1');});
-                  var hp=whHashPage().page;
-                  WhBridge.event(hp==='下线扫描'?'offline':(hp==='入库扫描'?'inbound':
-                    (t.indexOf('下线扫描')>=0?'offline':(t.indexOf('入库扫描')>=0?'inbound':'other'))));
-                })();""")
-                Toast.makeText(context, "识别成功 "+myVin6, Toast.LENGTH_SHORT).show()
-                fillAndConfirm(vin, myToken, "scan")
-                scope.launch {
-                    // 轮询成功提示最多 12 秒，成功后退管理再进驳运自动填
-                    val pollStart = System.currentTimeMillis()
-                    var done = false
-                    repeat(20) {
-                        if (!done) {
-                            delay(500)
-                            var success = false
-                            // 成功三路（对齐 iOS）：签名变化含本次VIN6 / 出现未标记新成功元素 /
-                            // 同签名含VIN6且已等≥4秒（同车重扫页面不重渲染兜底）
-                            webView.evaluateJavascript(
-                                "(function(){ $JS_FILL_INTO $JS_ROUTE var res=whResultSig(); var resChanged=window.__whResultBase!==undefined && res!==window.__whResultBase && res.toUpperCase().indexOf('$myVin6')>=0; var t=document.body.innerText||''; var succ=t.indexOf('扫描成功')>=0 && t.toUpperCase().indexOf('$myVin6')>=0; return resChanged || succ; })();"
-                            ) { r -> success = r == "true" }
-                            delay(200)
-                            if (success && pendingChainRef[0] != null && myToken == chainToken && vinBlockedRef[0] == null) {
-                                done = true
-                                val parent = if (pendingChainRef[0] == "下线驳运") "下线管理" else "入库管理"
-                                val child = pendingChainRef[0]!!
-                                pendingChainRef[0] = null
-                                gotoShortcut(parent, child, myToken) { if (myToken == chainToken && vinBlockedRef[0] == null) fillAndConfirm(vin, myToken, "transfer") }
-                            }
-                        }
-                    }
-                    // 无成功不强制跳转（对齐iOS）
+                // 重复提醒（1.5.20 同步 iOS）：先抓当前页面名，再对比本地
+                // 扫码记录的完整 VIN；有相同记录弹之前数据（时间/来源/页面），
+                // 确认才继续原流程，取消不填入也不记新记录。无重复直接原流程。
+                // 只在扫码入口弹，自动填入等其它路径不弹。
+                captureWarehousePage(webView, VWMS_KNOWN_PAGES) { page ->
+                    val previous = findWarehouseDuplicates(context, vin)
+                    if (previous.isEmpty()) proceedVwmsScan(vin, page)
+                    else pendingDuplicate = PendingDuplicate(vin, page, previous)
                 }
             }
         }
+    }
+    pendingDuplicate?.let { p ->
+        DuplicateVinDialog(p.vin, p.previous,
+            onConfirm = { pendingDuplicate = null; proceedVwmsScan(p.vin, p.page) },
+            onCancel = { pendingDuplicate = null })
     }
     if (showRecords) WarehouseRecordsSheet { showRecords = false }
     if (showShortcuts) {
@@ -1163,12 +1186,28 @@ const val VWMS_TAP_JS = """
 fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) {
     val context = LocalContext.current
     var scanning by remember { mutableStateOf(false) }
+    var pendingDuplicate by remember { mutableStateOf<PendingDuplicate?>(null) }
     var showRecords by remember { mutableStateOf(false) }
     var diagText by remember { mutableStateOf("鸿讯检测：等待点框/扫码") }
     val webView = remember { makeWebView(context) }
     DisposeWebViewOnRelease(webView)
     val diagEnabledState = rememberUpdatedState(diagEnabled) // 同上汽：桥接闭包读当前值，关闭时不写状态重组
     fun eval(js: String) { webView.post { webView.evaluateJavascript(js, null) } }
+
+    // 鸿讯扫码原流程（1.5.20 抽出）：无重复或重复弹框确认后才走这里；
+    // 取消重复弹框不会调用，等于不填入。page 为扫码时所在页面名。
+    fun proceedHongXunScan(vin: String, page: String) {
+        saveWarehouseRecord(context, "鸿讯物流", vin, page)
+        eval("""(function(){ $JS_FILL_INTO $JS_HX_AUTO
+          window.__whLastVin='$vin'; window.__whLastVinAt=Date.now();
+          if(whHxInboundConfirmOpen()){ try{ WhBridge.event('hxconfirmopen'); }catch(e){} return; }
+          var el=whFindVinInput();
+          // 扫码回填守卫（1.5.14）：只填真 VIN 框，实际库位等库位框不误填
+          if(el && !whHxExcludedTap(el,
+              (el.getBoundingClientRect().top+el.getBoundingClientRect().bottom)/2)){
+            whFillInto(el, '$vin'); whHxAfterFill(el, '$vin'); }
+        })();""")
+    }
 
     LaunchedEffect(Unit) {
         webView.addJavascriptInterface(WhBridge(context, "hongxun",
@@ -1209,18 +1248,22 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
                 // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
                 if (Vin.incompleteReason(vin) != null) return@NativeScanOverlay
                 scanning = false
-                saveWarehouseRecord(context, "鸿讯物流", vin)
-                eval("""(function(){ $JS_FILL_INTO $JS_HX_AUTO
-                  window.__whLastVin='$vin'; window.__whLastVinAt=Date.now();
-                  if(whHxInboundConfirmOpen()){ try{ WhBridge.event('hxconfirmopen'); }catch(e){} return; }
-                  var el=whFindVinInput();
-                  // 扫码回填守卫（1.5.14）：只填真 VIN 框，实际库位等库位框不误填
-                  if(el && !whHxExcludedTap(el,
-                      (el.getBoundingClientRect().top+el.getBoundingClientRect().bottom)/2)){
-                    whFillInto(el, '$vin'); whHxAfterFill(el, '$vin'); }
-                })();""")
+                // 重复提醒（1.5.20 同步 iOS）：先抓当前页面名，再对比本地
+                // 扫码记录的完整 VIN；有相同记录弹之前数据（时间/来源/页面），
+                // 确认才继续原流程，取消不填入也不记新记录。无重复直接原流程。
+                // 只在扫码入口弹，左侧自动填入等其它路径不弹。
+                captureWarehousePage(webView, HONGXUN_KNOWN_PAGES) { page ->
+                    val previous = findWarehouseDuplicates(context, vin)
+                    if (previous.isEmpty()) proceedHongXunScan(vin, page)
+                    else pendingDuplicate = PendingDuplicate(vin, page, previous)
+                }
             }
         }
+    }
+    pendingDuplicate?.let { p ->
+        DuplicateVinDialog(p.vin, p.previous,
+            onConfirm = { pendingDuplicate = null; proceedHongXunScan(p.vin, p.page) },
+            onCancel = { pendingDuplicate = null })
     }
     if (showRecords) WarehouseRecordsSheet { showRecords = false }
 }
@@ -1380,28 +1423,115 @@ private fun BoxScope.DiagStrip(text: String) {
     }
 }
 
-/** 扫码记录本地保存（上汽/鸿讯共用一份，含来源）。 */
-fun saveWarehouseRecord(context: Context, source: String, vin: String) {
+/** 扫码记录本地保存（上汽/鸿讯共用一份，含来源与扫码时页面）。
+ *  存储行：时间|来源|完整VIN|页面（1.5.20 起加页面，旧三字段行照常读）。 */
+fun saveWarehouseRecord(context: Context, source: String, vin: String, page: String = "") {
     try {
         val prefs = context.getSharedPreferences("workhub_records", Context.MODE_PRIVATE)
         val old = prefs.getString("list", "") ?: ""
-        val line = System.currentTimeMillis().toString() + "|" + source + "|" + vin
+        val cleanPage = page.replace("|", " ").replace("\n", " ").replace("\r", " ")
+            .trim().take(40)
+        val line = System.currentTimeMillis().toString() + "|" + source + "|" + vin +
+            "|" + cleanPage
         val lines = (listOf(line) + old.split("\n").filter { it.isNotEmpty() }).take(1000)
         prefs.edit().putString("list", lines.joinToString("\n")).apply()
     } catch (e: Exception) { }
 }
 
-/** 一条仓储扫码记录（raw 为存储原行，删除时按原行精确删一条）。 */
-private data class WarehouseRecord(val timeMs: Long, val source: String, val vin: String, val raw: String)
+/** 一条仓储扫码记录（raw 为存储原行，删除时按原行精确删一条；
+ *  page 为扫码时页面名，1.5.20 之前的旧记录为空）。 */
+private data class WarehouseRecord(val timeMs: Long, val source: String, val vin: String,
+                                   val page: String, val raw: String)
 
 private fun loadWarehouseRecords(context: Context): List<WarehouseRecord> {
     val raw = context.getSharedPreferences("workhub_records", Context.MODE_PRIVATE)
         .getString("list", "") ?: ""
     return raw.split("\n").filter { it.isNotEmpty() }.mapNotNull { line ->
-        val parts = line.split("|", limit = 3)
+        val parts = line.split("|", limit = 4)
         if (parts.size < 3) null
-        else WarehouseRecord(parts[0].toLongOrNull() ?: 0L, parts[1], parts[2], line)
+        else WarehouseRecord(parts[0].toLongOrNull() ?: 0L, parts[1], parts[2],
+            parts.getOrNull(3) ?: "", line)
     }
+}
+
+/** 本地扫码记录里完整 VIN 相同的旧记录（最新在前，上汽/鸿讯共用一份，
+ *  跨来源也算重复）。只在扫码入口、保存本次记录之前调用。 */
+private fun findWarehouseDuplicates(context: Context, vin: String): List<WarehouseRecord> =
+    loadWarehouseRecords(context).filter { it.vin.equals(vin, ignoreCase = true) }
+
+/** 重复弹框待确认的一次扫码（确认走原流程，取消不填不记）。 */
+private data class PendingDuplicate(val vin: String, val page: String,
+                                    val previous: List<WarehouseRecord>)
+
+// 扫码时页面名识别（对齐 iOS recordScan）：已知功能名优先，取不到记「未知页面」。
+private val VWMS_KNOWN_PAGES = listOf("入库扫描", "入库检查", "下线扫描", "下线驳运",
+    "入库驳运", "无计划移位（驳运）", "无计划移位(驳运)", "出库扫描", "库存查询")
+private val HONGXUN_KNOWN_PAGES = listOf("移车待检", "入库任务", "出库任务", "入库",
+    "出库", "库存查询", "车辆查询")
+
+/** 抓当前网页页面名（上汽先用 hash 路由页名，再对齐 iOS 的标题/顶部功能名）。
+ *  抓不到给「未知页面」；回调在主线程，拿到后才查重/填入，页面不会被填入后跳转污染。 */
+private fun captureWarehousePage(webView: WebView, known: List<String>,
+                                 onPage: (String) -> Unit) {
+    val knownJs = known.joinToString(",") { "'" + it + "'" }
+    val js = """(function(){
+      try{ if(typeof whHashPage==='function'){ var hp=whHashPage().page; if(hp) return hp; } }catch(e){}
+      var known=[$knownJs];
+      function norm(t){ return ((t||'')+'').replace(/[\s\u00a0\u3000]+/g,''); }
+      var dt=norm(document.title||'');
+      if(known.indexOf(dt)>=0) return dt;
+      var topLimit=(window.innerHeight||0)*0.18;
+      var els=document.querySelectorAll('div, span, p, h1, h2, h3, header, nav');
+      for(var i=0;i<els.length;i++){
+        var t=norm(els[i].innerText||els[i].textContent||'');
+        if(known.indexOf(t)<0) continue;
+        var r=els[i].getBoundingClientRect();
+        if(r.width>0&&r.height>0&&r.top>=0&&r.top<=topLimit) return t;
+      }
+      return '';
+    })()"""
+    try {
+        webView.evaluateJavascript(js) { result ->
+            val page = unquoteJsString(result)
+            onPage(if (page.isEmpty()) "未知页面" else page)
+        }
+    } catch (e: Exception) {
+        onPage("未知页面")
+    }
+}
+
+/** evaluateJavascript 返回 JSON 引号字符串，还原成原文。 */
+private fun unquoteJsString(result: String?): String {
+    var t = (result ?: "").trim()
+    if (t.length >= 2 && t.startsWith("\"") && t.endsWith("\"")) t = t.substring(1, t.length - 1)
+    if (t == "null") return ""
+    t = Regex("\\\\u([0-9a-fA-F]{4})").replace(t) { m ->
+        m.groupValues[1].toInt(16).toChar().toString()
+    }
+    return t.replace("\\\"", "\"").replace("\\\\", "\\").trim()
+}
+
+/** 重复 VIN 提醒（1.5.20 同步 iOS）：弹出之前数据（时间/来源/页面），
+ *  确认继续原流程，取消（或点框外/返回）不填入。最多列最近 5 次。 */
+@Composable
+private fun DuplicateVinDialog(vin: String, previous: List<WarehouseRecord>,
+                               onConfirm: () -> Unit, onCancel: () -> Unit) {
+    val fmt = remember { SimpleDateFormat("yyyy年M月d日 HH:mm:ss", Locale.CHINA) }
+    val lines = previous.take(5).map { r ->
+        fmt.format(Date(r.timeMs)) + " · " + r.source + " · " +
+            r.page.ifEmpty { "未知页面" }
+    }
+    val more = if (previous.size > 5)
+        "\n…等共 " + previous.size + " 次（只显示最近 5 次）" else ""
+    AlertDialog(onDismissRequest = onCancel,
+        title = { Text("该车架号之前扫过") },
+        text = {
+            Text("完整车架号：" + vin + "\n之前扫过 " + previous.size + " 次：\n" +
+                lines.joinToString("\n") + more +
+                "\n\n确认后继续填入，取消则不填入。")
+        },
+        confirmButton = { Button(onClick = onConfirm) { Text("确认继续") } },
+        dismissButton = { TextButton(onClick = onCancel) { Text("取消") } })
 }
 
 private fun writeWarehouseRecords(context: Context, records: List<WarehouseRecord>) {
@@ -1434,7 +1564,8 @@ private fun WarehouseRecordsSheet(onClose: () -> Unit) {
                     val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
                     val text = records.joinToString("\n") {
                         fmt.format(Date(it.timeMs)) + "\t" + it.vin +
-                            "\t后6位:" + it.vin.takeLast(6) + "\t" + it.source
+                            "\t后6位:" + it.vin.takeLast(6) + "\t" + it.source +
+                            if (it.page.isEmpty()) "" else "\t" + it.page
                     }
                     val send = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
@@ -1483,7 +1614,8 @@ private fun WarehouseRecordsSheet(onClose: () -> Unit) {
                                 verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text(record.vin, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                                    Text("后6位 " + record.vin.takeLast(6) + " · " + record.source,
+                                    Text("后6位 " + record.vin.takeLast(6) + " · " + record.source +
+                                        if (record.page.isEmpty()) "" else " · " + record.page,
                                         fontSize = 13.sp, color = Color.Gray)
                                     Text(dateFmt.format(Date(record.timeMs)),
                                         fontSize = 12.sp, color = Color.Gray)
