@@ -783,7 +783,6 @@ fun makeWebView(context: Context, desktopUa: Boolean = false): WebView {
 fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) {
     val context = LocalContext.current
     var scanning by remember { mutableStateOf(false) }
-    var pendingDuplicate by remember { mutableStateOf<PendingDuplicate?>(null) }
     var showShortcuts by remember { mutableStateOf(false) }
     var showRecords by remember { mutableStateOf(false) }
     val pendingChainRef = remember { arrayOfNulls<String>(1) } // 入库驳运/下线驳运（普通引用，避免状态捕获竞态）
@@ -944,8 +943,8 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
         }
     }
 
-    // 上汽扫码原流程（1.5.20 抽出）：无重复或重复弹框确认后才走这里；
-    // 取消重复弹框不会调用，等于不填入。page 为扫码时所在页面名。
+    // 上汽扫码原流程（1.5.21 恢复）：扫码后直接填后 6 位走原自动链，
+    // 不再查重弹框拦截。page 为扫码时所在页面名（记入扫码记录）。
     val proceedVwmsScan = proceed@{ vin: String, page: String ->
         // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
         if (Vin.incompleteReason(vin) != null) return@proceed
@@ -1058,22 +1057,13 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
                 // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
                 if (Vin.incompleteReason(vin) != null) return@NativeScanOverlay
                 scanning = false
-                // 重复提醒（1.5.20 同步 iOS）：先抓当前页面名，再对比本地
-                // 扫码记录的完整 VIN；有相同记录弹之前数据（时间/来源/页面），
-                // 确认才继续原流程，取消不填入也不记新记录。无重复直接原流程。
-                // 只在扫码入口弹，自动填入等其它路径不弹。
+                // 1.5.21 撤销 1.5.20 查重弹框拦截：抓页面名（记记录用）后
+                // 直接走原填入流程。查旧记录改到扫码记录页「扫码查库」。
                 captureWarehousePage(webView, VWMS_KNOWN_PAGES) { page ->
-                    val previous = findWarehouseDuplicates(context, vin)
-                    if (previous.isEmpty()) proceedVwmsScan(vin, page)
-                    else pendingDuplicate = PendingDuplicate(vin, page, previous)
+                    proceedVwmsScan(vin, page)
                 }
             }
         }
-    }
-    pendingDuplicate?.let { p ->
-        DuplicateVinDialog(p.vin, p.previous,
-            onConfirm = { pendingDuplicate = null; proceedVwmsScan(p.vin, p.page) },
-            onCancel = { pendingDuplicate = null })
     }
     if (showRecords) WarehouseRecordsSheet { showRecords = false }
     if (showShortcuts) {
@@ -1186,7 +1176,6 @@ const val VWMS_TAP_JS = """
 fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) {
     val context = LocalContext.current
     var scanning by remember { mutableStateOf(false) }
-    var pendingDuplicate by remember { mutableStateOf<PendingDuplicate?>(null) }
     var showRecords by remember { mutableStateOf(false) }
     var diagText by remember { mutableStateOf("鸿讯检测：等待点框/扫码") }
     val webView = remember { makeWebView(context) }
@@ -1194,8 +1183,8 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
     val diagEnabledState = rememberUpdatedState(diagEnabled) // 同上汽：桥接闭包读当前值，关闭时不写状态重组
     fun eval(js: String) { webView.post { webView.evaluateJavascript(js, null) } }
 
-    // 鸿讯扫码原流程（1.5.20 抽出）：无重复或重复弹框确认后才走这里；
-    // 取消重复弹框不会调用，等于不填入。page 为扫码时所在页面名。
+    // 鸿讯扫码原流程（1.5.21 恢复）：扫码后直接填完整 VIN 走原自动链，
+    // 不再查重弹框拦截。page 为扫码时所在页面名（记入扫码记录）。
     fun proceedHongXunScan(vin: String, page: String) {
         saveWarehouseRecord(context, "鸿讯物流", vin, page)
         eval("""(function(){ $JS_FILL_INTO $JS_HX_AUTO
@@ -1248,22 +1237,13 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
                 // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
                 if (Vin.incompleteReason(vin) != null) return@NativeScanOverlay
                 scanning = false
-                // 重复提醒（1.5.20 同步 iOS）：先抓当前页面名，再对比本地
-                // 扫码记录的完整 VIN；有相同记录弹之前数据（时间/来源/页面），
-                // 确认才继续原流程，取消不填入也不记新记录。无重复直接原流程。
-                // 只在扫码入口弹，左侧自动填入等其它路径不弹。
+                // 1.5.21 撤销 1.5.20 查重弹框拦截：抓页面名（记记录用）后
+                // 直接走原填入流程。查旧记录改到扫码记录页「扫码查库」。
                 captureWarehousePage(webView, HONGXUN_KNOWN_PAGES) { page ->
-                    val previous = findWarehouseDuplicates(context, vin)
-                    if (previous.isEmpty()) proceedHongXunScan(vin, page)
-                    else pendingDuplicate = PendingDuplicate(vin, page, previous)
+                    proceedHongXunScan(vin, page)
                 }
             }
         }
-    }
-    pendingDuplicate?.let { p ->
-        DuplicateVinDialog(p.vin, p.previous,
-            onConfirm = { pendingDuplicate = null; proceedHongXunScan(p.vin, p.page) },
-            onCancel = { pendingDuplicate = null })
     }
     if (showRecords) WarehouseRecordsSheet { showRecords = false }
 }
@@ -1454,14 +1434,14 @@ private fun loadWarehouseRecords(context: Context): List<WarehouseRecord> {
     }
 }
 
-/** 本地扫码记录里完整 VIN 相同的旧记录（最新在前，上汽/鸿讯共用一份，
- *  跨来源也算重复）。只在扫码入口、保存本次记录之前调用。 */
-private fun findWarehouseDuplicates(context: Context, vin: String): List<WarehouseRecord> =
+/** 本地扫码记录里完整 VIN 相同的记录（最新在前，上汽/鸿讯共用一份，
+ *  跨来源也算）。1.5.21 起只供扫码记录页「扫码查库」查询，
+ *  扫码填入入口不再查重拦截。 */
+private fun findWarehouseRecordsByVin(context: Context, vin: String): List<WarehouseRecord> =
     loadWarehouseRecords(context).filter { it.vin.equals(vin, ignoreCase = true) }
 
-/** 重复弹框待确认的一次扫码（确认走原流程，取消不填不记）。 */
-private data class PendingDuplicate(val vin: String, val page: String,
-                                    val previous: List<WarehouseRecord>)
+/** 「扫码查库」一次查询结果（只查不填、不记新记录）。 */
+private data class WarehouseLookup(val vin: String, val matches: List<WarehouseRecord>)
 
 // 扫码时页面名识别（对齐 iOS recordScan）：已知功能名优先，取不到记「未知页面」。
 private val VWMS_KNOWN_PAGES = listOf("入库扫描", "入库检查", "下线扫描", "下线驳运",
@@ -1470,7 +1450,7 @@ private val HONGXUN_KNOWN_PAGES = listOf("移车待检", "入库任务", "出库
     "出库", "库存查询", "车辆查询")
 
 /** 抓当前网页页面名（上汽先用 hash 路由页名，再对齐 iOS 的标题/顶部功能名）。
- *  抓不到给「未知页面」；回调在主线程，拿到后才查重/填入，页面不会被填入后跳转污染。 */
+ *  抓不到给「未知页面」；回调在主线程，拿到后才填入，页面不会被填入后跳转污染。 */
 private fun captureWarehousePage(webView: WebView, known: List<String>,
                                  onPage: (String) -> Unit) {
     val knownJs = known.joinToString(",") { "'" + it + "'" }
@@ -1511,27 +1491,35 @@ private fun unquoteJsString(result: String?): String {
     return t.replace("\\\"", "\"").replace("\\\\", "\\").trim()
 }
 
-/** 重复 VIN 提醒（1.5.20 同步 iOS）：弹出之前数据（时间/来源/页面），
- *  确认继续原流程，取消（或点框外/返回）不填入。最多列最近 5 次。 */
+/** 「扫码查库」结果（1.5.21）：只查本地扫码记录，不填入、不记新记录、
+ *  不自动确认。有相同 VIN 显示总次数与最近 5 次（时间/来源/页面），
+ *  没有显示无记录；可关闭或再扫一次。 */
 @Composable
-private fun DuplicateVinDialog(vin: String, previous: List<WarehouseRecord>,
-                               onConfirm: () -> Unit, onCancel: () -> Unit) {
+private fun WarehouseLookupDialog(lookup: WarehouseLookup,
+                                  onRescan: () -> Unit, onClose: () -> Unit) {
     val fmt = remember { SimpleDateFormat("yyyy年M月d日 HH:mm:ss", Locale.CHINA) }
-    val lines = previous.take(5).map { r ->
-        fmt.format(Date(r.timeMs)) + " · " + r.source + " · " +
-            r.page.ifEmpty { "未知页面" }
-    }
-    val more = if (previous.size > 5)
-        "\n…等共 " + previous.size + " 次（只显示最近 5 次）" else ""
-    AlertDialog(onDismissRequest = onCancel,
-        title = { Text("该车架号之前扫过") },
+    val matches = lookup.matches
+    AlertDialog(onDismissRequest = onClose,
+        title = { Text(if (matches.isEmpty()) "无记录" else "查到之前记录") },
         text = {
-            Text("完整车架号：" + vin + "\n之前扫过 " + previous.size + " 次：\n" +
-                lines.joinToString("\n") + more +
-                "\n\n确认后继续填入，取消则不填入。")
+            if (matches.isEmpty()) {
+                Text("完整车架号：" + lookup.vin +
+                    "\n本地扫码记录里没有这辆车。\n本次只查不填，没有新增记录。")
+            } else {
+                val lines = matches.take(5).map { r ->
+                    fmt.format(Date(r.timeMs)) + " · " + r.source + " · " +
+                        r.page.ifEmpty { "未知页面" }
+                }
+                val more = if (matches.size > 5)
+                    "\n…等共 " + matches.size + " 次（只显示最近 5 次）" else ""
+                Text("完整车架号：" + lookup.vin +
+                    "\n之前扫过 " + matches.size + " 次：\n" +
+                    lines.joinToString("\n") + more +
+                    "\n\n本次只查不填，没有新增记录。")
+            }
         },
-        confirmButton = { Button(onClick = onConfirm) { Text("确认继续") } },
-        dismissButton = { TextButton(onClick = onCancel) { Text("取消") } })
+        confirmButton = { Button(onClick = onRescan) { Text("再扫一次") } },
+        dismissButton = { TextButton(onClick = onClose) { Text("关闭") } })
 }
 
 private fun writeWarehouseRecords(context: Context, records: List<WarehouseRecord>) {
@@ -1541,7 +1529,8 @@ private fun writeWarehouseRecords(context: Context, records: List<WarehouseRecor
 
 /** 扫码记录页（1.5.19 同步 iOS 1.7.50）：上汽/鸿讯共用一份记录，
  *  搜索完整车架号/后6位/任意片段实时过滤（不区分大小写、忽略首尾空格），
- *  点记录复制完整 VIN，单条删除（搜索中按原行删不错位）、清空、导出分享。 */
+ *  点记录复制完整 VIN，单条删除（搜索中按原行删不错位）、清空、导出分享。
+ *  1.5.21 加「扫码查库」：扫码只查本地记录显示之前数据，不填不记。 */
 @Composable
 private fun WarehouseRecordsSheet(onClose: () -> Unit) {
     val context = LocalContext.current
@@ -1549,6 +1538,8 @@ private fun WarehouseRecordsSheet(onClose: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var confirmClear by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<WarehouseRecord?>(null) }
+    var lookupScanning by remember { mutableStateOf(false) }
+    var lookupResult by remember { mutableStateOf<WarehouseLookup?>(null) }
     val filtered = remember(query, records) {
         val q = query.trim()
         if (q.isEmpty()) records
@@ -1591,6 +1582,14 @@ private fun WarehouseRecordsSheet(onClose: () -> Unit) {
                 } else null,
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp))
+            // 扫码查库（1.5.21）：扫码只查本地记录，有就显示之前数据，
+            // 没有显示无记录；不填入、不记新记录、不自动确认。
+            Button(onClick = { lookupScanning = true },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+                Icon(Icons.Filled.QrCodeScanner, null)
+                Spacer(Modifier.width(8.dp))
+                Text("扫码查库（只查不填）")
+            }
             if (records.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text("还没有扫码记录。扫码成功后自动保存在本机。", color = Color.Gray)
@@ -1660,5 +1659,18 @@ private fun WarehouseRecordsSheet(onClose: () -> Unit) {
                 }) { Text("清空") }
             },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } })
+    }
+    if (lookupScanning) {
+        // 只查不填：不调用 saveWarehouseRecord、不碰网页、不自动确认
+        NativeScanOverlay(onCancel = { lookupScanning = false }) { vin ->
+            if (Vin.incompleteReason(vin) != null) return@NativeScanOverlay
+            lookupScanning = false
+            lookupResult = WarehouseLookup(vin, findWarehouseRecordsByVin(context, vin))
+        }
+    }
+    lookupResult?.let { result ->
+        WarehouseLookupDialog(result,
+            onRescan = { lookupResult = null; lookupScanning = true },
+            onClose = { lookupResult = null })
     }
 }
