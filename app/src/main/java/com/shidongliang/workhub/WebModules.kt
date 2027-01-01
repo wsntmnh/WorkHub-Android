@@ -788,6 +788,8 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
     // 正常扫码查库显示（1.5.21）：识别后查本地记录，有才显示之前数据，
     // 非阻塞卡片，不拦截/延迟填入确认；无记录不显示（并清掉旧卡片）。
     var scanNotice by remember { mutableStateOf<Pair<WarehouseLookup, Long>?>(null) }
+    // 只有手动打开扫描（右侧扫码按钮）才查库比对；业务点框扫描不比对（Ws 修正）
+    var manualScanLookup by remember { mutableStateOf(false) }
     val pendingChainRef = remember { arrayOfNulls<String>(1) } // 入库驳运/下线驳运（普通引用，避免状态捕获竞态）
     val lastScanRef = remember { arrayOf("", 0L) } // 同VIN防扫码回调双触发（新token会绕过JS阶段锁）
     var lastVin6 by remember { mutableStateOf("") }
@@ -1007,7 +1009,7 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
 
     LaunchedEffect(Unit) {
         webView.addJavascriptInterface(WhBridge(context, "vwms",
-            onScan = { scanning = true
+            onScan = { manualScanLookup = false; scanning = true
                 if (diagEnabledState.value) diagText = "上汽检测：已收到扫码请求，打开扫码页" },
             onEvent = { name ->
                 when {
@@ -1042,7 +1044,7 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
         }
         webView.loadUrl("https://vwms-pv.saicmotor.com/mobile/")
     }
-    LaunchedEffect(scanSignal) { if (scanSignal) { scanning = true; onScanHandled() } }
+    LaunchedEffect(scanSignal) { if (scanSignal) { manualScanLookup = true; scanning = true; onScanHandled() } }
     LaunchedEffect(diagEnabled) { eval("window.__whDiagEnabled=$diagEnabled;") }
 
     Box(Modifier.fillMaxSize()) {
@@ -1056,16 +1058,19 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
             ToolChip("刷新") { webView.reload() }
         }
         if (scanning) {
-            NativeScanOverlay(onCancel = { scanning = false }) { vin ->
+            NativeScanOverlay(onCancel = { scanning = false; manualScanLookup = false }) { vin ->
                 // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
                 if (Vin.incompleteReason(vin) != null) return@NativeScanOverlay
                 scanning = false
                 // 1.5.21：打开扫描识别后查本地记录库（保存本次之前查，
                 // 显示的是之前数据）；有相同 VIN 非阻塞显示，没有不显示。
                 // 不弹框拦截、不只查不填，填入确认流程照常立即走。
-                val previous = findWarehouseRecordsByVin(context, vin)
-                scanNotice = if (previous.isEmpty()) null
+                scanNotice = if (!manualScanLookup) null else {
+                    val previous = findWarehouseRecordsByVin(context, vin)
+                    if (previous.isEmpty()) null
                     else WarehouseLookup(vin, previous) to System.currentTimeMillis()
+                }
+                manualScanLookup = false
                 captureWarehousePage(webView, VWMS_KNOWN_PAGES) { page ->
                     proceedVwmsScan(vin, page)
                 }
@@ -1190,6 +1195,8 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
     // 正常扫码查库显示（1.5.21）：识别后查本地记录，有才显示之前数据，
     // 非阻塞卡片，不拦截/延迟填入确认；无记录不显示（并清掉旧卡片）。
     var scanNotice by remember { mutableStateOf<Pair<WarehouseLookup, Long>?>(null) }
+    // 只有手动打开扫描（右侧扫码按钮）才查库比对；业务点框扫描不比对（Ws 修正）
+    var manualScanLookup by remember { mutableStateOf(false) }
     var diagText by remember { mutableStateOf("鸿讯检测：等待点框/扫码") }
     val webView = remember { makeWebView(context) }
     DisposeWebViewOnRelease(webView)
@@ -1213,7 +1220,7 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
 
     LaunchedEffect(Unit) {
         webView.addJavascriptInterface(WhBridge(context, "hongxun",
-            onScan = { scanning = true
+            onScan = { manualScanLookup = false; scanning = true
                 if (diagEnabledState.value) diagText = "鸿讯检测：已收到扫码请求，打开扫码页" },
             onEvent = { name ->
                 if (name.startsWith("diag:") && diagEnabledState.value)
@@ -1235,7 +1242,7 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
         }
         webView.loadUrl("https://www.hongxunyun.cn/wms-app/pages/login/index?redirect=%252Fpages%252Fhome%252Findex")
     }
-    LaunchedEffect(scanSignal) { if (scanSignal) { scanning = true; onScanHandled() } }
+    LaunchedEffect(scanSignal) { if (scanSignal) { manualScanLookup = true; scanning = true; onScanHandled() } }
     LaunchedEffect(diagEnabled) { eval("window.__whDiagEnabled=$diagEnabled;") }
 
     Box(Modifier.fillMaxSize()) {
@@ -1246,16 +1253,19 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
             ToolChip("记录") { showRecords = true }
         }
         if (scanning) {
-            NativeScanOverlay(onCancel = { scanning = false }) { vin ->
+            NativeScanOverlay(onCancel = { scanning = false; manualScanLookup = false }) { vin ->
                 // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
                 if (Vin.incompleteReason(vin) != null) return@NativeScanOverlay
                 scanning = false
                 // 1.5.21：打开扫描识别后查本地记录库（保存本次之前查，
                 // 显示的是之前数据）；有相同 VIN 非阻塞显示，没有不显示。
                 // 不弹框拦截、不只查不填，填入确认流程照常立即走。
-                val previous = findWarehouseRecordsByVin(context, vin)
-                scanNotice = if (previous.isEmpty()) null
+                scanNotice = if (!manualScanLookup) null else {
+                    val previous = findWarehouseRecordsByVin(context, vin)
+                    if (previous.isEmpty()) null
                     else WarehouseLookup(vin, previous) to System.currentTimeMillis()
+                }
+                manualScanLookup = false
                 captureWarehousePage(webView, HONGXUN_KNOWN_PAGES) { page ->
                     proceedHongXunScan(vin, page)
                 }
