@@ -785,6 +785,9 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
     var scanning by remember { mutableStateOf(false) }
     var showShortcuts by remember { mutableStateOf(false) }
     var showRecords by remember { mutableStateOf(false) }
+    // 正常扫码查库显示（1.5.21）：识别后查本地记录，有才显示之前数据，
+    // 非阻塞卡片，不拦截/延迟填入确认；无记录不显示（并清掉旧卡片）。
+    var scanNotice by remember { mutableStateOf<Pair<WarehouseLookup, Long>?>(null) }
     val pendingChainRef = remember { arrayOfNulls<String>(1) } // 入库驳运/下线驳运（普通引用，避免状态捕获竞态）
     val lastScanRef = remember { arrayOf("", 0L) } // 同VIN防扫码回调双触发（新token会绕过JS阶段锁）
     var lastVin6 by remember { mutableStateOf("") }
@@ -1057,12 +1060,19 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
                 // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
                 if (Vin.incompleteReason(vin) != null) return@NativeScanOverlay
                 scanning = false
-                // 1.5.21 撤销 1.5.20 查重弹框拦截：抓页面名（记记录用）后
-                // 直接走原填入流程。查旧记录改到扫码记录页「扫码查库」。
+                // 1.5.21：打开扫描识别后查本地记录库（保存本次之前查，
+                // 显示的是之前数据）；有相同 VIN 非阻塞显示，没有不显示。
+                // 不弹框拦截、不只查不填，填入确认流程照常立即走。
+                val previous = findWarehouseRecordsByVin(context, vin)
+                scanNotice = if (previous.isEmpty()) null
+                    else WarehouseLookup(vin, previous) to System.currentTimeMillis()
                 captureWarehousePage(webView, VWMS_KNOWN_PAGES) { page ->
                     proceedVwmsScan(vin, page)
                 }
             }
+        }
+        scanNotice?.let { (lookup, shownAt) ->
+            PreviousScanCard(lookup, shownAt) { scanNotice = null }
         }
     }
     if (showRecords) WarehouseRecordsSheet { showRecords = false }
@@ -1177,6 +1187,9 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
     val context = LocalContext.current
     var scanning by remember { mutableStateOf(false) }
     var showRecords by remember { mutableStateOf(false) }
+    // 正常扫码查库显示（1.5.21）：识别后查本地记录，有才显示之前数据，
+    // 非阻塞卡片，不拦截/延迟填入确认；无记录不显示（并清掉旧卡片）。
+    var scanNotice by remember { mutableStateOf<Pair<WarehouseLookup, Long>?>(null) }
     var diagText by remember { mutableStateOf("鸿讯检测：等待点框/扫码") }
     val webView = remember { makeWebView(context) }
     DisposeWebViewOnRelease(webView)
@@ -1237,12 +1250,19 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
                 // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
                 if (Vin.incompleteReason(vin) != null) return@NativeScanOverlay
                 scanning = false
-                // 1.5.21 撤销 1.5.20 查重弹框拦截：抓页面名（记记录用）后
-                // 直接走原填入流程。查旧记录改到扫码记录页「扫码查库」。
+                // 1.5.21：打开扫描识别后查本地记录库（保存本次之前查，
+                // 显示的是之前数据）；有相同 VIN 非阻塞显示，没有不显示。
+                // 不弹框拦截、不只查不填，填入确认流程照常立即走。
+                val previous = findWarehouseRecordsByVin(context, vin)
+                scanNotice = if (previous.isEmpty()) null
+                    else WarehouseLookup(vin, previous) to System.currentTimeMillis()
                 captureWarehousePage(webView, HONGXUN_KNOWN_PAGES) { page ->
                     proceedHongXunScan(vin, page)
                 }
             }
+        }
+        scanNotice?.let { (lookup, shownAt) ->
+            PreviousScanCard(lookup, shownAt) { scanNotice = null }
         }
     }
     if (showRecords) WarehouseRecordsSheet { showRecords = false }
@@ -1435,8 +1455,8 @@ private fun loadWarehouseRecords(context: Context): List<WarehouseRecord> {
 }
 
 /** 本地扫码记录里完整 VIN 相同的记录（最新在前，上汽/鸿讯共用一份，
- *  跨来源也算）。1.5.21 起只供扫码记录页「扫码查库」查询，
- *  扫码填入入口不再查重拦截。 */
+ *  跨来源也算）。1.5.21：正常扫码识别后查库显示之前数据（非阻塞，
+ *  不拦截填入），扫码记录页「扫码查库」也用它。 */
 private fun findWarehouseRecordsByVin(context: Context, vin: String): List<WarehouseRecord> =
     loadWarehouseRecords(context).filter { it.vin.equals(vin, ignoreCase = true) }
 
@@ -1489,6 +1509,40 @@ private fun unquoteJsString(result: String?): String {
         m.groupValues[1].toInt(16).toChar().toString()
     }
     return t.replace("\\\"", "\"").replace("\\\\", "\\").trim()
+}
+
+/** 正常扫码查到旧记录时的非阻塞显示（1.5.21）：底部卡片显示总次数与
+ *  最近 5 次（时间/来源/页面），12 秒自动消失，也可点关闭；不拦截、
+ *  不延迟填入与自动确认，卡片以外区域照常操作。无记录时不显示此卡。 */
+@Composable
+private fun BoxScope.PreviousScanCard(lookup: WarehouseLookup, shownAt: Long,
+                                      onClose: () -> Unit) {
+    val fmt = remember { SimpleDateFormat("yyyy年M月d日 HH:mm:ss", Locale.CHINA) }
+    LaunchedEffect(shownAt) { delay(12000); onClose() }
+    Surface(shape = RoundedCornerShape(14.dp), color = Color(0xFF1F2937).copy(alpha = 0.94f),
+        shadowElevation = 4.dp,
+        modifier = Modifier.align(Alignment.BottomCenter).zIndex(8f)
+            .fillMaxWidth().padding(horizontal = 14.dp, vertical = 64.dp)) {
+        Row(Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+            verticalAlignment = Alignment.Top) {
+            Column(Modifier.weight(1f)) {
+                Text("该车之前扫过 " + lookup.matches.size + " 次",
+                    color = Color(0xFFFBBF24), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text(lookup.vin, color = Color.White, fontSize = 13.sp)
+                lookup.matches.take(5).forEach { r ->
+                    Text(fmt.format(Date(r.timeMs)) + " · " + r.source + " · " +
+                        r.page.ifEmpty { "未知页面" },
+                        color = Color(0xFFD1D5DB), fontSize = 12.sp)
+                }
+                if (lookup.matches.size > 5)
+                    Text("…等共 " + lookup.matches.size + " 次（只显示最近 5 次）",
+                        color = Color(0xFF9CA3AF), fontSize = 12.sp)
+            }
+            IconButton(onClick = onClose) {
+                Icon(Icons.Filled.Close, "关闭", tint = Color.White)
+            }
+        }
+    }
 }
 
 /** 「扫码查库」结果（1.5.21）：只查本地扫码记录，不填入、不记新记录、
