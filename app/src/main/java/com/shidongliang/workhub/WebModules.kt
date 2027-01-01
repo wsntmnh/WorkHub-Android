@@ -2,6 +2,7 @@ package com.shidongliang.workhub
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -11,7 +12,10 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.Toast
 import android.webkit.WebViewClient
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -19,6 +23,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -26,7 +31,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Locale
 
 // 网页模块：上汽仓储 / 鸿讯物流 / 荣威预调表。只做网页容器 + 原生扫码填值，
 // 不调用任何接口；账号密码 Ws 自己输入，登录成功后存本机加密存储自动登录。
@@ -776,6 +783,7 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
     val context = LocalContext.current
     var scanning by remember { mutableStateOf(false) }
     var showShortcuts by remember { mutableStateOf(false) }
+    var showRecords by remember { mutableStateOf(false) }
     val pendingChainRef = remember { arrayOfNulls<String>(1) } // 入库驳运/下线驳运（普通引用，避免状态捕获竞态）
     val lastScanRef = remember { arrayOf("", 0L) } // 同VIN防扫码回调双触发（新token会绕过JS阶段锁）
     var lastVin6 by remember { mutableStateOf("") }
@@ -981,6 +989,7 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
         Row(Modifier.align(Alignment.TopEnd).zIndex(3f).padding(top = 28.dp, end = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             ToolChip("快捷") { showShortcuts = true }
+            ToolChip("记录") { showRecords = true }
             ToolChip("刷新") { webView.reload() }
         }
         if (scanning) {
@@ -1042,6 +1051,7 @@ fun VwmsModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onSca
             }
         }
     }
+    if (showRecords) WarehouseRecordsSheet { showRecords = false }
     if (showShortcuts) {
         AlertDialog(onDismissRequest = { showShortcuts = false },
             title = { Text("快捷") },
@@ -1152,6 +1162,7 @@ const val VWMS_TAP_JS = """
 fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, onScanHandled: () -> Unit) {
     val context = LocalContext.current
     var scanning by remember { mutableStateOf(false) }
+    var showRecords by remember { mutableStateOf(false) }
     var diagText by remember { mutableStateOf("鸿讯检测：等待点框/扫码") }
     val webView = remember { makeWebView(context) }
     DisposeWebViewOnRelease(webView)
@@ -1188,6 +1199,10 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
     Box(Modifier.fillMaxSize()) {
         AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
         if (diagEnabled) DiagStrip(diagText)
+        // 扫码记录入口（1.5.19 同步 iOS 1.7.50）：只加记录小钮，少挡网页按钮
+        Row(Modifier.align(Alignment.TopEnd).zIndex(3f).padding(top = 28.dp, end = 8.dp)) {
+            ToolChip("记录") { showRecords = true }
+        }
         if (scanning) {
             NativeScanOverlay(onCancel = { scanning = false }) { vin ->
                 // 扫码入口守卫（1.5.18）：非 17 位校验正确 VIN 不填入
@@ -1206,6 +1221,7 @@ fun HongXunModule(active: Boolean, diagEnabled: Boolean, scanSignal: Boolean, on
             }
         }
     }
+    if (showRecords) WarehouseRecordsSheet { showRecords = false }
 }
 
 // 鸿讯（对齐 iOS 1.6.4–1.6.6）：只有 VIN 框右侧红框区（右 28%）点按开扫码；
@@ -1372,4 +1388,144 @@ fun saveWarehouseRecord(context: Context, source: String, vin: String) {
         val lines = (listOf(line) + old.split("\n").filter { it.isNotEmpty() }).take(1000)
         prefs.edit().putString("list", lines.joinToString("\n")).apply()
     } catch (e: Exception) { }
+}
+
+/** 一条仓储扫码记录（raw 为存储原行，删除时按原行精确删一条）。 */
+private data class WarehouseRecord(val timeMs: Long, val source: String, val vin: String, val raw: String)
+
+private fun loadWarehouseRecords(context: Context): List<WarehouseRecord> {
+    val raw = context.getSharedPreferences("workhub_records", Context.MODE_PRIVATE)
+        .getString("list", "") ?: ""
+    return raw.split("\n").filter { it.isNotEmpty() }.mapNotNull { line ->
+        val parts = line.split("|", limit = 3)
+        if (parts.size < 3) null
+        else WarehouseRecord(parts[0].toLongOrNull() ?: 0L, parts[1], parts[2], line)
+    }
+}
+
+private fun writeWarehouseRecords(context: Context, records: List<WarehouseRecord>) {
+    context.getSharedPreferences("workhub_records", Context.MODE_PRIVATE)
+        .edit().putString("list", records.joinToString("\n") { it.raw }).apply()
+}
+
+/** 扫码记录页（1.5.19 同步 iOS 1.7.50）：上汽/鸿讯共用一份记录，
+ *  搜索完整车架号/后6位/任意片段实时过滤（不区分大小写、忽略首尾空格），
+ *  点记录复制完整 VIN，单条删除（搜索中按原行删不错位）、清空、导出分享。 */
+@Composable
+private fun WarehouseRecordsSheet(onClose: () -> Unit) {
+    val context = LocalContext.current
+    var records by remember { mutableStateOf(loadWarehouseRecords(context)) }
+    var query by remember { mutableStateOf("") }
+    var confirmClear by remember { mutableStateOf(false) }
+    var pendingDelete by remember { mutableStateOf<WarehouseRecord?>(null) }
+    val filtered = remember(query, records) {
+        val q = query.trim()
+        if (q.isEmpty()) records
+        else records.filter { it.vin.contains(q, ignoreCase = true) }
+    }
+    val dateFmt = remember { SimpleDateFormat("yyyy年M月d日 HH:mm:ss", Locale.CHINA) }
+    Surface(Modifier.fillMaxSize().zIndex(6f), color = Color(0xFFF4F6FB)) {
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = {
+                    if (records.isEmpty()) return@TextButton
+                    val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
+                    val text = records.joinToString("\n") {
+                        fmt.format(Date(it.timeMs)) + "\t" + it.vin +
+                            "\t后6位:" + it.vin.takeLast(6) + "\t" + it.source
+                    }
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "扫码记录")
+                        putExtra(Intent.EXTRA_TEXT, text)
+                    }
+                    context.startActivity(Intent.createChooser(send, "导出扫码记录"))
+                }, enabled = records.isNotEmpty()) { Text("导出") }
+                Text("扫码记录", fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                if (records.isNotEmpty()) {
+                    TextButton(onClick = { confirmClear = true }) {
+                        Text("清空", color = Color(0xFFD92D20))
+                    }
+                }
+                TextButton(onClick = onClose) { Text("完成") }
+            }
+            OutlinedTextField(query, { query = it },
+                label = { Text("搜索车架号（完整/后6位/片段）") },
+                leadingIcon = { Icon(Icons.Filled.Search, null) },
+                trailingIcon = if (query.isNotEmpty()) {
+                    { IconButton(onClick = { query = "" }) { Icon(Icons.Filled.Close, "清除搜索") } }
+                } else null,
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp))
+            if (records.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("还没有扫码记录。扫码成功后自动保存在本机。", color = Color.Gray)
+                }
+            } else if (filtered.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("没有找到包含「" + query.trim() + "」的车架号记录。", color = Color.Gray)
+                }
+            } else {
+                LazyColumn(Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(vertical = 8.dp)) {
+                    itemsIndexed(filtered, key = { index, r -> index.toString() + "|" + r.raw }) { _, record ->
+                        Surface(shape = RoundedCornerShape(14.dp), color = Color.White,
+                            shadowElevation = 1.dp,
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                context.copyText(record.vin)
+                                Toast.makeText(context, "已复制 " + record.vin, Toast.LENGTH_SHORT).show()
+                            }) {
+                            Row(Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(record.vin, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                                    Text("后6位 " + record.vin.takeLast(6) + " · " + record.source,
+                                        fontSize = 13.sp, color = Color.Gray)
+                                    Text(dateFmt.format(Date(record.timeMs)),
+                                        fontSize = 12.sp, color = Color.Gray)
+                                }
+                                IconButton(onClick = { pendingDelete = record }) {
+                                    Icon(Icons.Filled.Delete, "删除记录", tint = Color(0xFFD92D20))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pendingDelete?.let { target ->
+        AlertDialog(onDismissRequest = { pendingDelete = null },
+            title = { Text("删除记录") },
+            text = { Text("确定删除这条记录吗？\n" + target.vin) },
+            confirmButton = {
+                Button(onClick = {
+                    // 按存储原行删一条（搜索过滤后也不错位）；同毫秒同 VIN 只删一条
+                    val idx = records.indexOfFirst { it.raw == target.raw }
+                    if (idx >= 0) {
+                        records = records.toMutableList().also { it.removeAt(idx) }
+                        writeWarehouseRecords(context, records)
+                    }
+                    pendingDelete = null
+                }) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } })
+    }
+    if (confirmClear) {
+        AlertDialog(onDismissRequest = { confirmClear = false },
+            title = { Text("清空全部扫码记录？") },
+            text = { Text("此操作不可撤销，确定要清空全部扫码记录吗？") },
+            confirmButton = {
+                Button(onClick = {
+                    records = emptyList()
+                    writeWarehouseRecords(context, records)
+                    confirmClear = false
+                    Toast.makeText(context, "扫码记录已清空", Toast.LENGTH_SHORT).show()
+                }) { Text("清空") }
+            },
+            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } })
+    }
 }
