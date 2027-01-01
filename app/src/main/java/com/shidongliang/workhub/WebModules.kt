@@ -42,7 +42,7 @@ import java.util.Date
 import java.util.Locale
 
 // 网页模块：上汽仓储 / 鸿讯物流 / 荣威预调表。只做网页容器 + 原生扫码填值
-//（预调表扫码搜索兜底只读 GET 腾讯文档 dop-api 取 A 列整行，不改表）；
+//（预调表扫码搜索不切电脑版：手机版内定位 A 列，内部模型/导出本地搜整行兜底，只查不改表）；
 // 账号密码 Ws 自己输入，登录成功后存本机加密存储自动登录。
 
 /** 网页里共用的填值：真实编辑（execCommand insertText）让 Vue/uni-app 表单模型更新，
@@ -1743,7 +1743,7 @@ private fun ydbVerifyFindJs(vin: String): String = """
 })()
 """
 
-/** 选 A 列（1.5.23，只搜 A 列车架号列）：名称框填 A:A 回车选中整列，
+/** 手机版内选 A 列（1.5.24）：名称框（若有）填 A:A 回车选中整列，
  *  再打开查找，让查找尽量限定在 A 列；名称框找不到就跳过这步。
  *  只选中不改表。 */
 private fun ydbSelectColumnAJs(): String = """
@@ -1783,8 +1783,8 @@ private fun ydbSelectColumnAJs(): String = """
 })()
 """
 
-/** 核对查找落点列（1.5.23）：名称框显示当前单元格引用，列不是 A
- *  说明命中的不是车架号列，按没定位上处理继续本地 A 列搜索；
+/** 核对手机版查找落点列（1.5.24）：名称框显示当前单元格引用，列不是 A
+ *  说明命中的不是车架号列，按没定位上处理继续内部模型/导出搜整行；
  *  读不到名称框回 unknown，不误杀查找结果。 */
 private fun ydbVerifyColumnAJs(): String = """
 (function(){
@@ -1816,9 +1816,9 @@ private fun ydbVerifyColumnAJs(): String = """
 })()
 """
 
-/** 1.5.23 本地搜索共用深搜：遍历页面数据模型 / 接口返回的 JSON，
- *  找含完整 VIN（或后6位）的单元格，并把同一行其它单元格一起带回。
- *  只读遍历，不改任何数据；带节点预算和去重，防大表卡死。 */
+/** 1.5.24 本地搜索共用深搜（整行）：遍历页面数据模型，找含完整
+ *  VIN（或后6位）的任意列单元格，并把同一行其它单元格一起带回；
+ *  A 列命中排最前。只读遍历，不改数据；带节点预算和去重，防大表卡死。 */
 private const val YDB_DEEP_JS = """
 function ydbNorm(s){ return String(s).toUpperCase().replace(/[\s\-]/g,''); }
 function ydbScalar(v){
@@ -1849,27 +1849,27 @@ function ydbRowCells(arr){
   return out;
 }
 function ydbDeepSearch(roots, vin, source){
-  // 只搜 A 列（车架号列）：命中必须落在第 1 列，整行其它列只作显示，
-  // 不拿其它列里的相同字符串当结果（Ws 圈定 A 列）。
+  // 整行搜：任意列命中都算（1.5.24 起不再只认 A 列），
+  // 结果按命中列排序，A 列命中优先显示。
   var vin6=vin.substring(vin.length-6);
   var full=[], last6=[], seen={}, scanned=0, budget=250000;
   var visited=(typeof WeakSet!=='undefined') ? new WeakSet() : null;
-  function addMatch(list, row, header, rowIndex){
-    if(list.length>=8) return;
+  function addMatch(list, row, header, rowIndex, colIndex){
+    if(list.length>=16) return;
     var clean=row.filter(function(c){ return c!==''; });
     if(!clean.length) return;
-    var key=clean.join('|').substring(0,300);
+    var key=colIndex+'|'+clean.join('|').substring(0,300);
     if(seen[key]) return;
     seen[key]=1;
     list.push({row:row, header:header||[], rowIndex:rowIndex,
-      colIndex:0, source:source});
+      colIndex:colIndex||0, source:source});
   }
-  function checkA(str, row, header, rowIndex){
+  function checkCell(str, row, header, rowIndex, colIndex){
     if(!str || str.length<6 || str.length>160) return;
     var norm=ydbNorm(str);
-    if(norm.indexOf(vin)>=0) addMatch(full, row, header, rowIndex);
+    if(norm.indexOf(vin)>=0) addMatch(full, row, header, rowIndex, colIndex);
     else if(str.length<=48 && norm.indexOf(vin6)>=0)
-      addMatch(last6, row, header, rowIndex);
+      addMatch(last6, row, header, rowIndex, colIndex);
   }
   function maxColOf(node, inherited){
     var cand=[node.maxcol, node.maxCol, node.colCount, node.columnCount,
@@ -1894,14 +1894,17 @@ function ydbDeepSearch(roots, vin, source){
     }
     scanned++;
     if(Array.isArray(node)){
-      // 数组行：只查第 1 格（A 列），父数组首行当表头，整行带回显示
+      // 数组行：整行每一格都查，父数组首行当表头，整行带回显示
       var header=[];
       if(parentArr && indexInParent>0 && Array.isArray(parentArr[0]))
         header=ydbRowCells(parentArr[0]);
       if(node.length && !Array.isArray(node[0])){
-        var first=node[0];
-        var firstText=(typeof first==='string') ? first : ydbScalar(first);
-        checkA(firstText, ydbRowCells(node), header, indexInParent);
+        var rowCells=ydbRowCells(node);
+        for(var ci=0;ci<node.length && ci<40;ci++){
+          var cell=node[ci];
+          var cellText=(typeof cell==='string') ? cell : ydbScalar(cell);
+          checkCell(cellText, rowCells, header, indexInParent, ci);
+        }
       }
       for(var j=0;j<node.length && scanned<=budget;j++)
         walk(node[j], depth+1, node, j, maxCol);
@@ -1909,14 +1912,14 @@ function ydbDeepSearch(roots, vin, source){
       var keys=[];
       try{ keys=Object.keys(node); }catch(e){ return; }
       var effMaxCol=maxColOf(node, maxCol);
-      // 单元格索引图（键=row*列数+col，腾讯 dop-api 常见格式）：
-      // 只认 col=0 的键，整行按同行键序拼回
+      // 单元格索引图（键=row*列数+col，腾讯内部模型常见格式）：
+      // 整行每列都查，整行按同行键序拼回
       var numericKeys=keys.filter(function(k){ return /^[0-9]+$/.test(k); });
       if(effMaxCol>0 && numericKeys.length>=2
           && numericKeys.length>=keys.length*0.6){
         numericKeys.forEach(function(k){
           var idx=parseInt(k,10);
-          if(idx%effMaxCol!==0) return;
+          var colIndex=idx%effMaxCol;
           var rowIndex=Math.floor(idx/effMaxCol);
           var cellText=ydbScalar(node[k]);
           if(!cellText || cellText.length<6) return;
@@ -1926,10 +1929,10 @@ function ydbDeepSearch(roots, vin, source){
             row.push(ydbScalar(v).substring(0,100));
           }
           while(row.length && !row[row.length-1]) row.pop();
-          checkA(cellText, row, [], rowIndex);
+          checkCell(cellText, row, [], rowIndex, colIndex);
         });
-      }else if(keys.length>1){
-        // 对象行：只查首字段（A 列），整组键值带回显示，表头用键名
+      }else if(keys.length>1 && keys.length<=80){
+        // 对象行：每个字段都查，整组键值带回显示，表头用键名
         var vals=[], hdrs=[];
         for(var k2=0;k2<keys.length && vals.length<40;k2++){
           vals.push(ydbScalar(node[keys[k2]]).substring(0,100));
@@ -1938,10 +1941,10 @@ function ydbDeepSearch(roots, vin, source){
         var isCellObj=parentArr && keys.length<=3
           && (keys.indexOf('v')>=0 || keys.indexOf('value')>=0
             || keys.indexOf('text')>=0);
-        var firstVal=node[keys[0]];
-        if(!isCellObj && (typeof firstVal==='string'
-            || typeof firstVal==='number'))
-          checkA(vals[0], vals, hdrs, indexInParent);
+        if(!isCellObj){
+          for(var k3=0;k3<vals.length;k3++)
+            checkCell(vals[k3], vals, hdrs, indexInParent, k3);
+        }
       }
       for(var m=0;m<keys.length && scanned<=budget;m++){
         var child=node[keys[m]];
@@ -1951,7 +1954,10 @@ function ydbDeepSearch(roots, vin, source){
     }
   }
   roots.forEach(function(r){ try{ walk(r, 0, null, -1, 0); }catch(e){} });
-  return {full:full, last6:last6, scanned:scanned};
+  // A 列命中优先，其余按列序；每类最多回 8 条
+  full.sort(function(a,b){ return a.colIndex-b.colIndex; });
+  last6.sort(function(a,b){ return a.colIndex-b.colIndex; });
+  return {full:full.slice(0,8), last6:last6.slice(0,8), scanned:scanned};
 }
 function ydbModelRoots(){
   var names=['SpreadsheetApp','clientVars','PublishStaticData',
@@ -1980,8 +1986,8 @@ function ydbModelRoots(){
 }
 """
 
-/** 页面探查（1.5.23）：视口宽、canvas、查找入口、内部全局对象、
- *  dop-api 请求痕迹，只回结构信息不回表格文字。 */
+/** 页面探查（1.5.24 手机版内）：视口宽、canvas、查找入口、内部全局对象、
+ *  接口请求痕迹，只回结构信息不回表格文字。 */
 private fun ydbProbeJs(): String = """
 (function(){
   try{
@@ -2011,7 +2017,7 @@ private fun ydbProbeJs(): String = """
   return 'innerWidth=' + (window.innerWidth||0)
     + ';canvas=' + canvas
     + ';查找入口=' + findEntry
-    + ';dop-api请求=' + dop
+    + ';接口请求痕迹=' + dop
     + ';内部对象=' + (model.names.join(',') || '无')
     + ';ready=' + document.readyState
     + (location.href.indexOf('login')>=0 ? ';疑似登录页' : '');
@@ -2019,33 +2025,7 @@ private fun ydbProbeJs(): String = """
 })()
 """
 
-/** 切电脑版/恢复手机版（1.5.23）：改 viewport meta 为宽 1280 并派发
- *  resize，让腾讯文档按桌面宽度布局出工具栏/查找入口；恢复时还原。 */
-private fun ydbDesktopViewportJs(desktop: Boolean): String = """
-(function(){
-  try{
-    var meta=document.querySelector('meta[name="viewport"]');
-    if(!meta){
-      meta=document.createElement('meta');
-      meta.setAttribute('name','viewport');
-      (document.head||document.documentElement).appendChild(meta);
-    }
-    if(${if (desktop) "true" else "false"}){
-      if(window.__ydbOrigViewport===undefined)
-        window.__ydbOrigViewport=meta.getAttribute('content')||'';
-      meta.setAttribute('content','width=1280');
-    }else{
-      meta.setAttribute('content',
-        window.__ydbOrigViewport || 'width=device-width, initial-scale=1');
-    }
-    try{ window.dispatchEvent(new Event('resize')); }catch(e){}
-    try{ window.dispatchEvent(new Event('orientationchange')); }catch(e){}
-    return 'ok|innerWidth=' + (window.innerWidth||0);
-  }catch(e){ return 'error|' + (e && e.message ? e.message : e); }
-})()
-"""
-
-/** 点电脑版工具栏的「查找」入口（1.5.23）：找可见小元素文字/标题
+/** 点手机版内的「查找」入口（1.5.24，不切电脑版）：找可见小元素文字/标题
  *  正好是查找的，点最小的那个打开查找框。只点查找，不点其它按钮。 */
 private fun ydbClickFindEntryJs(): String = """
 (function(){
@@ -2077,7 +2057,7 @@ private fun ydbClickFindEntryJs(): String = """
 })()
 """
 
-/** 探查腾讯文档内部 JS 查找 API（1.5.23）：枚举 SpreadsheetApp /
+/** 探查腾讯文档内部 JS 查找 API（1.5.24 手机版内）：枚举 SpreadsheetApp /
  *  workbook / 当前工作表上名字像查找的方法，只调用白名单里的
  *  show/open/find/search 类只读方法，其余只报名字进诊断。 */
 private fun ydbInternalFindJs(vin: String): String = """
@@ -2135,8 +2115,8 @@ private fun ydbInternalFindJs(vin: String): String = """
 })()
 """
 
-/** 本地搜索①页面数据模型（1.5.23）：深搜 SpreadsheetApp.workbook /
- *  clientVars 等已加载数据，命中回整行 JSON。只读。 */
+/** 本地搜索①页面数据模型深搜整行（1.5.24）：深搜 SpreadsheetApp.workbook /
+ *  clientVars 等已加载数据，任意列命中回整行 JSON。只读。 */
 private fun ydbModelSearchJs(vin: String): String = """
 (function(){
   try{
@@ -2154,154 +2134,499 @@ private fun ydbModelSearchJs(vin: String): String = """
 })()
 """
 
-/** 本地搜索②接口取数（1.5.23，异步任务）：复用页面自己发过的
- *  dop-api/opendoc、get/sheet 请求地址（带登录态与 xsrf），只改行范围
- *  分段 GET 全表，在页面内深搜 VIN 整行；压缩数据尝试解压再搜。
- *  只 GET 只查不改表；结果放 window.__ydbLocalJob 供原生轮询。 */
-private fun ydbDopSearchStartJs(vin: String): String = """
+/** 内部模型搜整行 + 手机版内定位 A 列（1.5.24）：直接读腾讯表格
+ *  SpreadsheetApp.workbook 各工作表单元格，先 A 列完整 VIN、再整行
+ *  完整 VIN、再 A 列后6位、再整行后6位；命中回整行并尝试内部选中
+ *  A 列对应行（setActiveCell/selectCell/setSelection，只选中不改表）。
+ *  不切电脑版、不改视口/UA、不重载。 */
+private fun ydbModelSheetSearchJs(vin: String): String = """
+(function(){
+  try{
+  $YDB_DEEP_JS
+  var vin='$vin', vin6=vin.substring(vin.length-6);
+  var wins=[window];
+  try{
+    for(var fi=0;fi<window.frames.length;fi++){
+      try{ if(window.frames[fi].document) wins.push(window.frames[fi]); }catch(e){}
+    }
+  }catch(e){}
+  var app=null;
+  wins.forEach(function(w){
+    try{
+      if(!app && w.SpreadsheetApp && w.SpreadsheetApp.workbook
+          && w.SpreadsheetApp.workbook.worksheetManager) app=w.SpreadsheetApp;
+    }catch(e){}
+  });
+  if(!app) return JSON.stringify({full:[],last6:[],scanned:0,
+    roots:'无SpreadsheetApp内部模型'});
+  var wb=app.workbook, list=[];
+  try{ list=wb.worksheetManager.getSheetList()||[]; }catch(e){}
+  var tabId='';
+  try{ tabId=new URLSearchParams(location.search).get('tab')||''; }catch(e){}
+  var ordered=list.slice().sort(function(a,b){
+    var ai='',bi='';
+    try{ ai=String(a.getSheetId()); }catch(e){}
+    try{ bi=String(b.getSheetId()); }catch(e){}
+    return (bi===tabId?1:0)-(ai===tabId?1:0);
+  });
+  function cellText(ws,r,c){
+    try{
+      var cell=ws.getCellDataAtPosition(r,c);
+      if(!cell) return '';
+      var fmt=null;
+      try{
+        if(cell.formattedValue
+            && typeof cell.formattedValue.value==='string')
+          fmt=cell.formattedValue.value;
+      }catch(e){}
+      var v=(fmt!=null && fmt!=='') ? fmt : cell.value;
+      if(v==null || typeof v==='object') return fmt||'';
+      return String(v);
+    }catch(e){ return ''; }
+  }
+  function headerOf(ws,rows,cols,hitRow){
+    for(var r=0;r<Math.min(rows,6);r++){
+      if(r===hitRow) continue;
+      var cells=[],n=0;
+      for(var c=0;c<cols;c++){
+        var t=cellText(ws,r,c); cells.push(t.substring(0,100));
+        if(t.trim()) n++;
+      }
+      if(n>=2) return cells;
+    }
+    return [];
+  }
+  var full=[],last6=[],scanned=0,budget=500000;
+  // pass: 0=A列完整 1=整行完整 2=A列后6位 3=整行后6位
+  for(var pass=0;pass<4;pass++){
+    if(pass===1 && full.length) break;
+    if(pass===2 && full.length) break;
+    if(pass===3 && (full.length || last6.length)) break;
+    var needle=(pass<2)?vin:vin6, aOnly=(pass%2===0);
+    var target=(pass<2)?full:last6;
+    for(var si=0;si<ordered.length && target.length<8;si++){
+      var ws=ordered[si],sheetName='',rows=0,cols=0;
+      try{
+        sheetName=String(ws.getSheetName());
+        rows=Math.min(ws.getRowCount()||0,30000);
+        cols=Math.min(ws.getColCount()||0,60);
+      }catch(e){ continue; }
+      for(var r=0;r<rows && target.length<8;r++){
+        var cEnd=aOnly?1:cols;
+        for(var c=0;c<cEnd;c++){
+          if(scanned>=budget) break;
+          scanned++;
+          var txt=cellText(ws,r,c);
+          if(!txt || txt.length<6) continue;
+          if(ydbNorm(txt).indexOf(needle)<0) continue;
+          var rowCells=[];
+          for(var cc=0;cc<cols;cc++)
+            rowCells.push(cellText(ws,r,cc).substring(0,100));
+          while(rowCells.length && !rowCells[rowCells.length-1])
+            rowCells.pop();
+          target.push({row:rowCells,header:headerOf(ws,rows,cols,r),
+            rowIndex:r,colIndex:c,sheet:sheetName,source:'内部模型'});
+          break; // 同一行只记一处
+        }
+        if(scanned>=budget) break;
+      }
+    }
+  }
+  // 命中后在手机版内定位 A 列对应行：内部选中方法，只选中不改表
+  var hits=full.length?full:last6, located='';
+  if(hits.length){
+    var h0=hits[0],ws0=null;
+    ordered.forEach(function(w){
+      try{ if(String(w.getSheetName())===h0.sheet) ws0=w; }catch(e){}
+    });
+    var tries=[];
+    try{
+      if(ws0 && wb.worksheetManager.setActiveSheet)
+        tries.push(['setActiveSheet',function(){
+          wb.worksheetManager.setActiveSheet(ws0.getSheetId()); }]);
+    }catch(e){}
+    try{
+      if(ws0 && wb.worksheetManager.activateSheet)
+        tries.push(['activateSheet',function(){
+          wb.worksheetManager.activateSheet(ws0.getSheetId()); }]);
+    }catch(e){}
+    try{
+      if(ws0 && ws0.setActiveCell)
+        tries.push(['setActiveCell',function(){
+          ws0.setActiveCell(h0.rowIndex,0); }]);
+    }catch(e){}
+    try{
+      if(ws0 && ws0.selectCell)
+        tries.push(['selectCell',function(){
+          ws0.selectCell(h0.rowIndex,0); }]);
+    }catch(e){}
+    try{
+      if(ws0 && ws0.setSelection)
+        tries.push(['setSelection',function(){
+          ws0.setSelection(h0.rowIndex,0,h0.rowIndex,0); }]);
+    }catch(e){}
+    tries.forEach(function(t){
+      try{ t[1](); located+=(located?',':'')+t[0]; }catch(e){}
+    });
+  }
+  return JSON.stringify({full:full,last6:last6,scanned:scanned,
+    roots:'SpreadsheetApp('+list.length+'个工作表)'
+      +(located?';已内部定位A列:'+located:'')});
+  }catch(e){
+    return JSON.stringify({full:[],last6:[],scanned:0,
+      roots:'error:'+(e && e.message ? e.message : e)});
+  }
+})()
+"""
+
+/** 手机版内定位到 A 列某行（1.5.24）：点工作表标签 + 内部选中
+ *  A 行 + 名称框（手机版若有）填 A 行号回车。只定位不改表，
+ *  不切电脑版、不改视口/UA。ref 形如 A123。 */
+private fun ydbGotoColumnAJs(ref: String, sheetName: String): String {
+    val safeSheet = sheetName.replace("\\", "").replace("'", "")
+        .replace("\n", " ").replace("\r", " ")
+    return """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var ref='$ref', sheetName='$safeSheet';
+  var m=ref.match(/^A([0-9]+)$/);
+  if(!m) return 'badref|'+ref;
+  var rowIndex=parseInt(m[1],10)-1, done=[];
+  if(sheetName){
+    var bestTab=null,bestArea=1e18;
+    ydbDocs().forEach(function(doc){
+      try{
+        var els=doc.querySelectorAll('div, span, li, a, button');
+        for(var i=0;i<els.length && i<8000;i++){
+          var t=(els[i].innerText||els[i].textContent||'').trim();
+          if(t!==sheetName || !ydbVisible(els[i])) continue;
+          var rc=els[i].getBoundingClientRect();
+          var area=rc.width*rc.height;
+          if(area>0 && area<bestArea){ bestArea=area; bestTab=els[i]; }
+        }
+      }catch(e){}
+    });
+    if(bestTab){ try{ bestTab.click(); done.push('切工作表'); }catch(e){} }
+  }
+  try{
+    var app=window.SpreadsheetApp, wb=app && app.workbook;
+    if(wb && wb.worksheetManager){
+      var list=wb.worksheetManager.getSheetList()||[], ws0=null;
+      list.forEach(function(w){
+        try{
+          if(!sheetName || String(w.getSheetName())===sheetName) ws0=ws0||w;
+        }catch(e){}
+      });
+      if(ws0){
+        try{
+          if(wb.worksheetManager.setActiveSheet){
+            wb.worksheetManager.setActiveSheet(ws0.getSheetId());
+            done.push('setActiveSheet');
+          }
+        }catch(e){}
+        try{
+          if(ws0.setActiveCell){
+            ws0.setActiveCell(rowIndex,0); done.push('setActiveCell');
+          }
+        }catch(e){}
+        try{
+          if(ws0.selectCell){
+            ws0.selectCell(rowIndex,0); done.push('selectCell');
+          }
+        }catch(e){}
+        try{
+          if(ws0.setSelection){
+            ws0.setSelection(rowIndex,0,rowIndex,0);
+            done.push('setSelection');
+          }
+        }catch(e){}
+      }
+    }
+  }catch(e){}
+  // 名称框（手机版若有）：只认名称框形态，填 A 行号回车定位
+  var cellRef=/^\$?[A-Za-z]{1,3}\$?[0-9]+(:\$?[A-Za-z]{1,3}\$?[0-9]+)?$/;
+  var scored=[];
+  ydbInputs().forEach(function(el){
+    if((el.tagName||'').toUpperCase()!=='INPUT') return;
+    if(el.disabled || el.readOnly || !ydbVisible(el)) return;
+    var hint=ydbHint(el), r=el.getBoundingClientRect();
+    var value=ydbInputValue(el).trim(), score=0;
+    if(/名称|name-?box/.test(hint)) score+=50;
+    if(cellRef.test(value)) score+=50;
+    if(r.top<240) score+=15;
+    if(r.width<=300) score+=10;
+    if(/公式|formula|查找|搜索|find|search/.test(hint)) score-=80;
+    scored.push({el:el,score:score});
+  });
+  scored.sort(function(a,b){ return b.score-a.score; });
+  if(scored.length && scored[0].score>=50){
+    ydbFill(scored[0].el, ref);
+    ydbEnter(scored[0].el);
+    done.push('名称框'+ref);
+  }
+  if(done.length) return 'located|'+done.join(',');
+  return 'notlocated|手机版内无内部选中/名称框可用';
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+}
+
+/** 导出兜底（1.5.24，异步任务）：走腾讯官方导出接口拿 xlsx，
+ *  在页面内解压解析、本地搜整行（A 列完整优先，再整行完整，
+ *  再后6位），命中回整行。只读导出不改表；下载地址不回原生。
+ *  结果放 window.__ydbLocalJob 供原生轮询。 */
+private fun ydbExportSearchStartJs(vin: String): String = """
 (function(){
   $YDB_DEEP_JS
-  var vin='$vin';
-  var job={done:false, progress:'准备接口取数…', result:'', error:''};
+  var vin='$vin', vin6=vin.substring(vin.length-6);
+  var job={done:false, progress:'导出表格本地搜整行…', result:'', error:''};
   window.__ydbLocalJob=job;
   function finish(obj){ job.result=JSON.stringify(obj); job.done=true; }
+  function fail(msg){
+    finish({full:[],last6:[],scanned:0,
+      roots:'导出失败:'+String(msg).substring(0,80)});
+  }
   (async function(){
-    var notes=[];
     try{
       if(location.host.indexOf('docs.qq.com')<0
           && location.host.indexOf('doc.weixin.qq.com')<0){
-        finish({full:[],last6:[],scanned:0,roots:'非腾讯文档域名，跳过接口'});
-        return;
+        fail('非腾讯文档域名'); return;
       }
-      var templates=[];
+      var cv=window.clientVars||{};
+      var docId=cv.localPadId || cv.padId
+        || location.pathname.split('/').filter(Boolean).pop();
+      if(!docId){ fail('拿不到文档id'); return; }
+      var sid='';
       try{
-        var res=performance.getEntriesByType('resource');
-        var seenT={};
-        for(var i=res.length-1;i>=0;i--){
-          var name=res[i].name;
-          if(name.indexOf('/dop-api/get/sheet')<0
-              && name.indexOf('/dop-api/opendoc')<0) continue;
-          try{
-            var u=new URL(name);
-            var key=u.pathname+'|'+(u.searchParams.get('padId')||'')
-              +'|'+(u.searchParams.get('subId')||'')
-              +'|'+(u.searchParams.get('id')||'');
-            if(seenT[key]) continue;
-            seenT[key]=1;
-            templates.push(u);
-          }catch(e){}
+        var entries=performance.getEntriesByType('resource');
+        for(var i=0;i<entries.length;i++){
+          var mm=entries[i].name.match(/[?&]sid=([^&#]+)/);
+          if(mm){ sid=decodeURIComponent(mm[1]); break; }
         }
       }catch(e){}
-      templates.sort(function(a,b){
-        var as=a.pathname.indexOf('get/sheet')>=0?0:1;
-        var bs=b.pathname.indexOf('get/sheet')>=0?0:1;
-        return as-bs;
-      });
-      if(!templates.length){
-        // 页面没留下请求痕迹：按当前地址拼 opendoc 试一次（无 xsrf 可能失败）
-        var m=location.pathname.match(/\/sheet\/([A-Za-z0-9]+)/);
-        if(m){
-          var tab=(location.search.match(/[?&]tab=([^&]+)/)||[])[1]||'BB08J2';
-          templates.push(new URL(location.origin
-            +'/dop-api/opendoc?tab='+tab+'&id='+m[1]
-            +'&normal=1&outformat=1&wb=1&nowb=0&noEscape=1'));
-          notes.push('无请求痕迹，拼opendoc试');
-        }
+      if(!sid){
+        try{ sid=new URLSearchParams(location.search).get('sid')||''; }
+        catch(e){}
       }
-      if(!templates.length){
-        finish({full:[],last6:[],scanned:0,roots:'没找到dop-api请求'});
+      if(!sid){
+        try{
+          var ccl=cv.collab_client_vars||{};
+          if(ccl.client && ccl.client.sid) sid=String(ccl.client.sid);
+        }catch(e){}
+      }
+      var q='wedoc_xsrf=1'+(sid?'&sid='+encodeURIComponent(sid):'');
+      var body=new URLSearchParams();
+      body.set('docId',docId); body.set('version','2');
+      body.set('captchaTicket',''); body.set('captchaRandstr','');
+      var resp=await fetch('/v1/export/export_office?'+q,{
+        method:'POST',credentials:'include',
+        headers:{'Content-Type':'application/x-www-form-urlencoded'},
+        body:body.toString()});
+      var j=null;
+      try{ j=await resp.json(); }catch(e){}
+      if(!resp.ok || !j || j.ret!==0 || !j.operationId){
+        fail('导出接口 ret='+(j&&j.ret)+' '+((j&&j.msg)||resp.status));
         return;
       }
-      var allFull=[], allLast6=[], totalScanned=0;
-      async function tryDecompress(text){
-        // 长 base64 串可能是 zlib/gzip 压缩的表格数据，解开再搜
-        var candidates=[];
-        var re=/[A-Za-z0-9+/=]{500,}/g, mm;
-        while((mm=re.exec(text)) && candidates.length<6)
-          candidates.push(mm[0]);
-        for(var c=0;c<candidates.length;c++){
-          var bin='';
-          try{ bin=atob(candidates[c]); }catch(e){ continue; }
-          var bytes=new Uint8Array(bin.length);
-          for(var b=0;b<bin.length;b++) bytes[b]=bin.charCodeAt(b);
-          var formats=['deflate','deflate-raw','gzip'];
-          for(var f=0;f<formats.length;f++){
-            try{
-              if(typeof DecompressionStream==='undefined') return null;
-              var stream=new Blob([bytes]).stream()
-                .pipeThrough(new DecompressionStream(formats[f]));
-              var out=await new Response(stream).text();
-              if(out && out.length>20) return out;
-            }catch(e){}
-          }
+      var fileUrl='';
+      for(var p=0;p<60;p++){
+        job.progress='导出表格中…('+(p+1)+')';
+        await new Promise(function(res){
+          setTimeout(res,p===0?600:1200); });
+        var pr=await fetch('/v1/export/query_progress?operationId='
+          +encodeURIComponent(j.operationId)+'&timestamp='+Date.now(),
+          {credentials:'include'});
+        var pj=null;
+        try{ pj=await pr.json(); }catch(e){}
+        if(!pr.ok || (pj && pj.ret!==undefined && pj.ret!==0)){
+          fail('导出进度 ret='+(pj&&pj.ret)+' '+((pj&&pj.msg)||pr.status));
+          return;
         }
-        return null;
-      }
-      function searchText(text, source){
-        var parsed=null;
-        var t=text.trim();
-        var wrap=t.match(/^[A-Za-z_$][\w$]*\(([\s\S]*)\)\s*;?$/);
-        if(wrap) t=wrap[1];
-        try{ parsed=JSON.parse(t); }catch(e){}
-        if(parsed){
-          var r=ydbDeepSearch([parsed], vin, source);
-          totalScanned+=r.scanned;
-          allFull=allFull.concat(r.full);
-          allLast6=allLast6.concat(r.last6);
-          var maxRow=-1;
-          try{
-            if(parsed.data && typeof parsed.data.maxrow==='number')
-              maxRow=parsed.data.maxrow;
-          }catch(e){}
-          return maxRow;
-        }
-        // 解析不了的原文无法判定列号，按只搜 A 列规则不拿原文乱匹配
-        return -1;
-      }
-      for(var ti=0; ti<templates.length && ti<2 && !allFull.length; ti++){
-        var tpl=templates[ti];
-        notes.push(tpl.pathname);
-        for(var start=0; start<10000 && !allFull.length; start+=2000){
-          var url=new URL(tpl.toString());
-          url.searchParams.set('startrow', String(start));
-          url.searchParams.set('endrow', String(start+1999));
-          url.searchParams.delete('callback');
-          job.progress='接口取数 '+(start+1)+'–'+(start+2000)+' 行…';
-          var resp=null, text='';
-          try{
-            resp=await fetch(url.toString(),
-              {credentials:'include', headers:{'Accept':'application/json'}});
-            text=await resp.text();
-          }catch(e){
-            notes.push('fetch失败:'+(e && e.message ? e.message : e));
-            break;
-          }
-          if(!resp.ok || !text){
-            notes.push('HTTP '+resp.status);
-            break;
-          }
-          var maxRow=searchText(text, '接口数据');
-          if(!allFull.length && text.toUpperCase().indexOf(vin)<0){
-            var plain=await tryDecompress(text);
-            if(plain) maxRow=searchText(plain, '接口数据(解压)');
-          }
-          if(maxRow>=0 && start+2000>maxRow) break;
-          if(text.length<200 && start>0) break;
+        if(pj && pj.status==='Done'){ fileUrl=pj.file_url||''; break; }
+        if(pj && pj.status && ['Processing','Pending','Waiting']
+            .indexOf(pj.status)===-1){
+          fail('导出状态 '+pj.status); return;
         }
       }
-      finish({full:allFull.slice(0,8), last6:allLast6.slice(0,8),
-        scanned:totalScanned, roots:notes.join(';')});
+      if(!fileUrl){ fail('导出超时或没给文件'); return; }
+      job.progress='解析导出表格搜整行…';
+      var fr=await fetch(fileUrl,{credentials:'include'});
+      if(!fr.ok){ fail('下载导出文件 HTTP '+fr.status); return; }
+      var buf=await fr.arrayBuffer();
+      if(buf.byteLength>40*1024*1024){ fail('导出文件太大'); return; }
+      var dv=new DataView(buf), u8=new Uint8Array(buf), eocd=-1;
+      for(var s=buf.byteLength-22;
+          s>=Math.max(0,buf.byteLength-65558);s--){
+        if(dv.getUint32(s,true)===0x06054b50){ eocd=s; break; }
+      }
+      if(eocd<0){ fail('导出文件不是xlsx'); return; }
+      var count=dv.getUint16(eocd+10,true);
+      var cdOff=dv.getUint32(eocd+16,true);
+      var files={},pos=cdOff;
+      for(var ci=0;ci<count;ci++){
+        if(dv.getUint32(pos,true)!==0x02014b50) break;
+        var method=dv.getUint16(pos+10,true);
+        var compSize=dv.getUint32(pos+20,true);
+        var nameLen=dv.getUint16(pos+28,true);
+        var extraLen=dv.getUint16(pos+30,true);
+        var commentLen=dv.getUint16(pos+32,true);
+        var localOff=dv.getUint32(pos+42,true);
+        var name=new TextDecoder().decode(
+          u8.subarray(pos+46,pos+46+nameLen));
+        files[name]={method:method,compSize:compSize,localOff:localOff};
+        pos+=46+nameLen+extraLen+commentLen;
+      }
+      async function readText(name){
+        var f=files[name];
+        if(!f) return '';
+        var lnLen=dv.getUint16(f.localOff+26,true);
+        var leLen=dv.getUint16(f.localOff+28,true);
+        var start=f.localOff+30+lnLen+leLen;
+        var comp=u8.subarray(start,start+f.compSize);
+        if(f.method===0) return new TextDecoder().decode(comp);
+        if(typeof DecompressionStream==='undefined')
+          throw new Error('系统不支持解压导出文件');
+        var stream=new Blob([comp]).stream()
+          .pipeThrough(new DecompressionStream('deflate-raw'));
+        return await new Response(stream).text();
+      }
+      function parseXml(text){
+        return new DOMParser().parseFromString(text,'text/xml');
+      }
+      var shared=[];
+      var ssText=await readText('xl/sharedStrings.xml');
+      if(ssText){
+        var sis=parseXml(ssText).getElementsByTagName('si');
+        for(var a=0;a<sis.length;a++){
+          var ts=sis[a].getElementsByTagName('t'),joined='';
+          for(var b=0;b<ts.length;b++) joined+=ts[b].textContent||'';
+          shared.push(joined);
+        }
+      }
+      var wbText=await readText('xl/workbook.xml');
+      var relsText=await readText('xl/_rels/workbook.xml.rels');
+      var relMap={};
+      if(relsText){
+        var rels=parseXml(relsText).getElementsByTagName('Relationship');
+        for(var rI=0;rI<rels.length;rI++){
+          var target=rels[rI].getAttribute('Target')||'';
+          if(target.charAt(0)==='/') target=target.slice(1);
+          else if(target.indexOf('xl/')!==0) target='xl/'+target;
+          relMap[rels[rI].getAttribute('Id')]=target;
+        }
+      }
+      var sheetDefs=[];
+      if(wbText){
+        var shEls=parseXml(wbText).getElementsByTagName('sheet');
+        for(var sI=0;sI<shEls.length;sI++){
+          var rid='',attrs=shEls[sI].attributes;
+          for(var aI=0;aI<attrs.length;aI++)
+            if(attrs[aI].localName==='id') rid=attrs[aI].value;
+          sheetDefs.push({
+            name:shEls[sI].getAttribute('name')||('工作表'+(sI+1)),
+            path:relMap[rid]||('xl/worksheets/sheet'+(sI+1)+'.xml')});
+        }
+      }
+      if(!sheetDefs.length){
+        Object.keys(files).forEach(function(nm){
+          if(/^xl\/worksheets\/sheet\d+\.xml$/.test(nm))
+            sheetDefs.push({name:nm,path:nm});
+        });
+      }
+      var allSheets=[];
+      for(var dI=0;dI<sheetDefs.length;dI++){
+        var xml=await readText(sheetDefs[dI].path);
+        if(!xml) continue;
+        var doc=parseXml(xml);
+        var rowEls=doc.getElementsByTagName('row');
+        var rowsMap={},maxRow=-1;
+        for(var rJ=0;rJ<rowEls.length;rJ++){
+          var rNum=parseInt(rowEls[rJ].getAttribute('r')||'0',10)-1;
+          if(rNum<0) rNum=rJ;
+          var cells=[];
+          var cEls=rowEls[rJ].getElementsByTagName('c');
+          for(var cJ=0;cJ<cEls.length;cJ++){
+            var refAttr=cEls[cJ].getAttribute('r')||'';
+            var colM=refAttr.match(/^([A-Z]+)/),col=cJ;
+            if(colM){
+              col=0;
+              for(var k=0;k<colM[1].length;k++)
+                col=col*26+(colM[1].charCodeAt(k)-64);
+              col-=1;
+            }
+            var tAttr=cEls[cJ].getAttribute('t')||'',val='';
+            if(tAttr==='inlineStr'){
+              var its=cEls[cJ].getElementsByTagName('t');
+              for(var tJ=0;tJ<its.length;tJ++)
+                val+=its[tJ].textContent||'';
+            }else{
+              var vEls=cEls[cJ].getElementsByTagName('v');
+              var raw=vEls.length?(vEls[0].textContent||''):'';
+              val=tAttr==='s'?(shared[parseInt(raw,10)]||''):raw;
+            }
+            cells[col]=val;
+          }
+          rowsMap[rNum]=cells;
+          if(rNum>maxRow) maxRow=rNum;
+        }
+        var rowsArr=[];
+        for(var rr=0;rr<=maxRow;rr++) rowsArr.push(rowsMap[rr]||[]);
+        allSheets.push({name:sheetDefs[dI].name,rows:rowsArr});
+      }
+      function headerOf(rows,hitRow){
+        for(var r=0;r<Math.min(rows.length,6);r++){
+          if(r===hitRow) continue;
+          var cells=rows[r]||[],n=0;
+          for(var c=0;c<cells.length;c++)
+            if(cells[c]!=null && String(cells[c]).trim()!=='') n++;
+          if(n>=2)
+            return cells.map(function(v){
+              return String(v==null?'':v).substring(0,100); });
+        }
+        return [];
+      }
+      var full=[],last6=[],scanned=0;
+      // pass: 0=A列完整 1=整行完整 2=A列后6位 3=整行后6位
+      for(var pass=0;pass<4;pass++){
+        if(pass===1 && full.length) break;
+        if(pass===2 && full.length) break;
+        if(pass===3 && (full.length || last6.length)) break;
+        var needle=(pass<2)?vin:vin6,aOnly=(pass%2===0);
+        var target=(pass<2)?full:last6;
+        allSheets.forEach(function(sh){
+          sh.rows.forEach(function(cells,rIdx){
+            if(target.length>=8) return;
+            var cEnd=aOnly?1:Math.min(cells.length,40);
+            for(var cIdx=0;cIdx<cEnd;cIdx++){
+              scanned++;
+              var v=cells[cIdx];
+              if(v && ydbNorm(v).indexOf(needle)>=0){
+                var rowCells=cells.slice(0,40).map(function(x){
+                  return String(x==null?'':x).substring(0,100); });
+                while(rowCells.length
+                    && !rowCells[rowCells.length-1]) rowCells.pop();
+                target.push({row:rowCells,
+                  header:headerOf(sh.rows,rIdx),rowIndex:rIdx,
+                  colIndex:cIdx,sheet:sh.name,source:'导出表格'});
+                break;
+              }
+            }
+          });
+        });
+      }
+      finish({full:full,last6:last6,scanned:scanned,
+        roots:'官方导出xlsx('+allSheets.length+'个工作表)本地搜整行'});
     }catch(e){
-      job.error=String(e && e.message ? e.message : e);
-      finish({full:[],last6:[],scanned:0,roots:'error:'+job.error});
+      fail(e && e.message ? e.message : e);
     }
   })();
   return 'started';
 })()
 """
 
-/** 轮询接口取数任务：未完成回 progress，完成回结果 JSON。 */
-private const val YDB_DOP_POLL_JS = """
+/** 轮询导出取数任务：未完成回 progress，完成回结果 JSON。 */
+private const val YDB_EXPORT_POLL_JS = """
 (function(){
   var job=window.__ydbLocalJob;
   if(!job) return 'none|任务不存在';
@@ -2340,10 +2665,16 @@ private fun formatYdbLocalResult(json: String, vin: String): Pair<String, String
             val row = m.optJSONArray("row") ?: continue
             val header = m.optJSONArray("header")
             val rowIndex = m.optInt("rowIndex", -1)
+            val colIndex = m.optInt("colIndex", 0)
+            val sheet = m.optString("sheet")
             val source = m.optString("source")
             sb.append("\n—— 第 ").append(i + 1).append(" 条")
-            if (rowIndex >= 0) sb.append("（表内约第 ").append(rowIndex + 1).append(" 行）")
+            if (sheet.isNotEmpty()) sb.append("（工作表「").append(sheet).append("」")
+            else sb.append("（")
+            if (rowIndex >= 0) sb.append("第 ").append(rowIndex + 1).append(" 行")
+            sb.append("，命中 ").append(ydbColLetter(colIndex)).append(" 列")
             if (source.isNotEmpty()) sb.append(" · ").append(source)
+            sb.append("）")
             sb.append(" ——\n")
             for (c in 0 until row.length()) {
                 val value = row.optString(c).trim()
@@ -2355,6 +2686,20 @@ private fun formatYdbLocalResult(json: String, vin: String): Pair<String, String
         }
         sb.append("\n只查不改表。")
         Pair(if (useFull) "查到整行信息" else "后6位查到整行信息", sb.toString().trim())
+    } catch (e: Exception) {
+        null
+    }
+}
+
+/** 本地搜整行第一条命中的行号与工作表名（手机版内定位 A 列行用）。 */
+private fun ydbFirstHit(json: String): Pair<Int, String>? {
+    return try {
+        val obj = org.json.JSONObject(json)
+        val full = obj.optJSONArray("full")
+        val arr = if (full != null && full.length() > 0) full
+            else obj.optJSONArray("last6")
+        val m = arr?.optJSONObject(0) ?: return null
+        Pair(m.optInt("rowIndex", -1), m.optString("sheet"))
     } catch (e: Exception) {
         null
     }
@@ -2397,21 +2742,18 @@ private suspend fun evalJsForResult(webView: WebView, js: String): String {
     }
 }
 
-/** 预调表原 UA（与 makeWebView desktopUa 一致）与电脑版查找用的桌面 UA。 */
-private const val YDB_ORIGINAL_UA =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
-private const val YDB_DESKTOP_UA =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-
 /** 荣威预调表：腾讯文档，应用内微信扫码登录不跳微信，手动粘贴。
- *  1.5.22 加「扫码搜索」；1.5.23 换方案（真机证实手机版 canvas 渲染、
- *  DOM 无单元格文字、合成 Ctrl+F 打不开查找框、手机版无查找入口）：
- *  只搜 A 列车架号列、定位对应行。扫码后依次：①DOM 查找（只认左侧
- *  A 列区域）②自动切电脑版（宽视口，必要时桌面 UA 重载）→ 名称框选
- *  A:A 整列 → 点查找入口/合成 Ctrl+F 填完整 VIN 回车，核对计数与落点
- *  列=A ③探查腾讯文档内部 JS 查找 API 并调用白名单只读方法
- *  ④本地兜底：页面数据模型 + dop-api 接口分段取数，只认 A 列命中，
- *  弹窗显示整行信息。只查不改表；全失败弹简洁诊断并复制 VIN。 */
+ *  1.5.24 扫码搜索改手机版内搜索（Ws：不要打开电脑版）：
+ *  全程不切电脑版、不改视口、不换 UA、不重载，页面保持手机版。
+ *  扫码后依次：①DOM 查找（只认左侧 A 列区域）②手机版内查找：
+ *  名称框（若有）选 A:A → 点手机版查找入口/内部 JS 查找 API/
+ *  合成 Ctrl+F 填完整 VIN 回车，核对计数与落点列=A
+ *  ③内部模型：SpreadsheetApp 各工作表先 A 列、再整行搜完整
+ *  VIN（后6位兜底），命中内部选中定位 A 列对应行 + 弹整行
+ *  ④页面数据深搜整行 ⑤官方导出 xlsx 本地搜整行兜底，命中
+ *  在手机版内定位 A 列对应行 + 弹整行。只查不改表；全失败弹
+ *  简洁诊断并复制 VIN。初始登录 UA 不变（应用内扫码登录用），
+ *  搜索过程不再打开电脑版布局。 */
 @Composable
 fun YuDiaoModule() {
     val context = LocalContext.current
@@ -2423,67 +2765,73 @@ fun YuDiaoModule() {
     var searchStage by remember { mutableStateOf("") }
     var diagnoseText by remember { mutableStateOf<String?>(null) }
     var resultDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var desktopForced by remember { mutableStateOf(false) }
-    val desktopState = rememberUpdatedState(desktopForced)
-
-    fun restoreMobile() {
-        // 恢复手机版视口与原 UA（不重载，登录态与当前页不动）
-        webView.post {
-            webView.evaluateJavascript(ydbDesktopViewportJs(false), null)
-            webView.settings.userAgentString = YDB_ORIGINAL_UA
-        }
-        desktopForced = false
-    }
-
-    suspend fun waitSheetReady(maxMs: Long): String {
-        var waited = 0L
-        var last = ""
-        while (waited < maxMs) {
-            last = evalJsForResult(webView, ydbProbeJs())
-            if (last.contains("ready=complete") && !last.contains("canvas=0;"))
-                return last
-            delay(700)
-            waited += 700
-        }
-        return last
-    }
 
     fun runSearch(vin: String) {
         if (searching) return
         searching = true
         scope.launch {
             val log = mutableListOf<String>()
-            // 电脑版查找一轮：选 A 列 → 查找入口/Ctrl+F → 填 VIN → 核对
+            // 本地搜整行命中：先在手机版内定位 A 列对应行，再弹整行
+            suspend fun showLocalResult(json: String, label: String): Boolean {
+                val result = formatYdbLocalResult(json, vin) ?: return false
+                var body = result.second
+                val hit = ydbFirstHit(json)
+                if (hit != null && hit.first >= 0) {
+                    val ref = "A" + (hit.first + 1)
+                    val goto = evalJsForResult(
+                        webView, ydbGotoColumnAJs(ref, hit.second))
+                    log.add("$label 手机版定位$ref: $goto")
+                    body += if (goto.startsWith("located|"))
+                        "\n已在手机版定位到 $ref，关掉弹窗可看。"
+                    else "\n手机版内定位没确认到，以上整行信息为准。"
+                }
+                resultDialog = Pair(result.first, body)
+                return true
+            }
+            // 手机版内查找一轮（不切电脑版）：选 A 列 → 查找入口/
+            // 内部 API/Ctrl+F → 填 VIN → 核对计数与落点列
             // 回 found（A 列定位）/ unknown（查找框已填入看结果）/
-            // notfound（明确未找到）/ noinput（查找框没打开）
-            suspend fun tryDesktopFind(label: String): String {
-                searchStage = "电脑版查找A列…"
+            // notfound（明确未找到或落点不在 A 列）/ noinput（没打开）
+            suspend fun tryMobileFind(): String {
+                searchStage = "手机版查找A列…"
                 val selectA = evalJsForResult(webView, ydbSelectColumnAJs())
-                log.add("$label 选A列: $selectA")
+                log.add("② 手机版选A列: $selectA")
                 if (selectA.startsWith("selected|")) delay(500)
                 var fillFind = ""
                 val entry = evalJsForResult(webView, ydbClickFindEntryJs())
-                log.add("$label 查找入口: $entry")
+                log.add("② 手机版查找入口: $entry")
                 if (entry.startsWith("clicked|")) {
                     delay(700)
                     fillFind = evalJsForResult(webView, ydbFillFindBoxJs(vin))
-                    log.add("$label 查找框填入: $fillFind")
+                    log.add("② 查找框填入: $fillFind")
+                }
+                if (!fillFind.startsWith("filled|")) {
+                    val internal = evalJsForResult(
+                        webView, ydbInternalFindJs(vin))
+                    log.add("② 内部JS查找API: $internal")
+                    if (internal.contains("已调用=") &&
+                        !internal.contains("已调用=无")) {
+                        delay(800)
+                        fillFind = evalJsForResult(
+                            webView, ydbFillFindBoxJs(vin))
+                        log.add("② 查找框填入(内部API后): $fillFind")
+                    }
                 }
                 if (!fillFind.startsWith("filled|")) {
                     val ctrlF = evalJsForResult(webView, ydbCtrlFJs())
-                    log.add("$label Ctrl+F: $ctrlF")
+                    log.add("② Ctrl+F: $ctrlF")
                     delay(700)
                     fillFind = evalJsForResult(webView, ydbFillFindBoxJs(vin))
-                    log.add("$label 查找框填入(Ctrl+F后): $fillFind")
+                    log.add("② 查找框填入(Ctrl+F后): $fillFind")
                 }
                 if (!fillFind.startsWith("filled|")) return "noinput"
                 delay(900)
                 val verify = evalJsForResult(webView, ydbVerifyFindJs(vin))
-                log.add("$label 查找核对: $verify")
+                log.add("② 查找核对: $verify")
                 if (verify.startsWith("found|")) {
                     val col = evalJsForResult(webView, ydbVerifyColumnAJs())
-                    log.add("$label 落点列核对: $col")
-                    // 落点不在 A 列：命中的不是车架号列，继续本地 A 列搜索
+                    log.add("② 落点列核对: $col")
+                    // 落点不在 A 列：命中的不是车架号列，继续搜整行
                     if (col.startsWith("wrongcol|")) return "notfound"
                     return "found"
                 }
@@ -2496,143 +2844,83 @@ fun YuDiaoModule() {
                     log.add("表格还没打开（页面未加载）")
                 } else {
                     val probe0 = evalJsForResult(webView, ydbProbeJs())
-                    log.add("探查: $probe0")
+                    log.add("探查(手机版): $probe0")
                     if (probe0.contains("疑似登录页")) {
                         log.add("先在预调表登录并打开表格再扫码搜索")
                     } else {
                         // ① DOM 查找，只认左侧 A 列区域
-                        searchStage = "正在A列查找…"
+                        searchStage = "手机版A列查找…"
                         val dom = evalJsForResult(webView, ydbDomFindJs(vin))
                         log.add("① DOM查找(A列区): $dom")
                         if (dom.startsWith("found|")) {
-                            Toast.makeText(context, "已在预调表A列定位",
+                            Toast.makeText(context, "已在手机版A列定位",
                                 Toast.LENGTH_SHORT).show()
                             return@launch
                         }
-                        // ② 自动切电脑版（宽视口）再查找 A 列
-                        searchStage = "切换电脑版查找…"
-                        val desktop = evalJsForResult(
-                            webView, ydbDesktopViewportJs(true))
-                        desktopForced = true
-                        log.add("② 切电脑版视口: $desktop")
-                        delay(1000)
-                        var findResult = tryDesktopFind("②")
+                        // ② 手机版内查找（不打开电脑版）
+                        val findResult = tryMobileFind()
                         if (findResult == "found") {
-                            Toast.makeText(context, "已在预调表A列定位",
+                            Toast.makeText(context, "已在手机版A列定位",
                                 Toast.LENGTH_SHORT).show()
                             return@launch
                         }
-                        if (findResult == "unknown") {
-                            Toast.makeText(context, "查找框已填入，请看查找结果",
-                                Toast.LENGTH_SHORT).show()
-                            return@launch
-                        }
-                        // ③ 探查内部 JS 查找 API（白名单只读方法）
-                        searchStage = "探查内部查找…"
-                        val internal = evalJsForResult(
-                            webView, ydbInternalFindJs(vin))
-                        log.add("③ 内部JS查找API: $internal")
-                        if (internal.contains("已调用=") &&
-                            !internal.contains("已调用=无")) {
-                            delay(800)
-                            val fillFind = evalJsForResult(
-                                webView, ydbFillFindBoxJs(vin))
-                            log.add("③ 查找框填入: $fillFind")
-                            if (fillFind.startsWith("filled|")) {
-                                delay(900)
-                                val verify = evalJsForResult(
-                                    webView, ydbVerifyFindJs(vin))
-                                log.add("③ 查找核对: $verify")
-                                if (verify.startsWith("found|")) {
-                                    val col = evalJsForResult(
-                                        webView, ydbVerifyColumnAJs())
-                                    log.add("③ 落点列核对: $col")
-                                    if (!col.startsWith("wrongcol|")) {
-                                        Toast.makeText(context,
-                                            "已在预调表A列定位",
-                                            Toast.LENGTH_SHORT).show()
-                                        return@launch
-                                    }
-                                }
-                            }
-                        }
-                        // 查找框始终打不开：桌面 UA 重载一次让页面按电脑版
-                        // 初始化，再查找一轮（登录 Cookie 不动）
-                        if (findResult == "noinput") {
-                            searchStage = "电脑版重载查找…"
-                            log.add("② 查找框没打开，桌面UA重载")
-                            webView.post {
-                                webView.settings.userAgentString =
-                                    YDB_DESKTOP_UA
-                                webView.reload()
-                            }
-                            delay(1200)
-                            val probe1 = waitSheetReady(15000)
-                            log.add("② 重载后探查: $probe1")
-                            evalJsForResult(webView, ydbDesktopViewportJs(true))
-                            delay(1000)
-                            findResult = tryDesktopFind("②重载")
-                            if (findResult == "found") {
-                                Toast.makeText(context, "已在预调表A列定位",
-                                    Toast.LENGTH_SHORT).show()
-                                return@launch
-                            }
-                            if (findResult == "unknown") {
-                                Toast.makeText(context,
-                                    "查找框已填入，请看查找结果",
-                                    Toast.LENGTH_SHORT).show()
-                                return@launch
-                            }
-                        }
-                        // ④ 本地兜底一：页面已加载数据模型，只认 A 列
-                        searchStage = "本地搜索A列…"
+                        // ③ 内部模型搜整行（A 列优先），命中定位 A 列行
+                        searchStage = "内部模型搜整行…"
+                        val sheetJson = evalJsForResult(
+                            webView, ydbModelSheetSearchJs(vin))
+                        log.add("③ 内部模型搜整行: " +
+                            ydbLocalNote(sheetJson))
+                        if (showLocalResult(sheetJson, "③")) return@launch
+                        // ④ 页面已加载数据深搜整行
+                        searchStage = "本地搜整行…"
                         val modelJson = evalJsForResult(
                             webView, ydbModelSearchJs(vin))
-                        log.add("④ 本地搜索(页面数据,A列): " +
+                        log.add("④ 本地搜整行(页面数据): " +
                             ydbLocalNote(modelJson))
-                        formatYdbLocalResult(modelJson, vin)?.let { result ->
-                            restoreMobile()
-                            resultDialog = result
-                            return@launch
-                        }
-                        // ④ 本地兜底二：dop-api 接口分段取数，只认 A 列
-                        searchStage = "接口取数搜索A列…"
-                        evalJsForResult(webView, ydbDopSearchStartJs(vin))
-                        var dopJson = ""
+                        if (showLocalResult(modelJson, "④")) return@launch
+                        // ⑤ 官方导出 xlsx 本地搜整行兜底
+                        searchStage = "导出表格搜整行…"
+                        evalJsForResult(webView, ydbExportSearchStartJs(vin))
+                        var exportJson = ""
                         var polls = 0
-                        while (polls < 60) {
+                        while (polls < 180) {
                             delay(500)
                             polls++
-                            val poll = evalJsForResult(webView, YDB_DOP_POLL_JS)
+                            val poll = evalJsForResult(
+                                webView, YDB_EXPORT_POLL_JS)
                             if (poll.startsWith("running|")) {
                                 searchStage = poll.removePrefix("running|")
-                                    .ifEmpty { "接口取数搜索A列…" }
+                                    .ifEmpty { "导出表格搜整行…" }
                             } else if (poll.startsWith("done|")) {
-                                dopJson = poll.removePrefix("done|")
+                                exportJson = poll.removePrefix("done|")
                                 break
                             } else {
-                                log.add("④ 接口取数轮询: $poll")
+                                log.add("⑤ 导出轮询: $poll")
                                 break
                             }
                         }
-                        if (dopJson.isNotEmpty()) {
-                            log.add("④ 本地搜索(接口数据,A列): " +
-                                ydbLocalNote(dopJson))
-                            formatYdbLocalResult(dopJson, vin)?.let { result ->
-                                restoreMobile()
-                                resultDialog = result
+                        if (exportJson.isNotEmpty()) {
+                            log.add("⑤ 导出本地搜整行: " +
+                                ydbLocalNote(exportJson))
+                            if (showLocalResult(exportJson, "⑤"))
                                 return@launch
-                            }
                         } else {
-                            log.add("④ 接口取数超时或无结果")
+                            log.add("⑤ 导出超时或无结果")
+                        }
+                        // 查找框填过但判不准、本地也没命中：留查找结果看
+                        if (findResult == "unknown") {
+                            Toast.makeText(context,
+                                "查找框已填入，请看手机版查找结果",
+                                Toast.LENGTH_SHORT).show()
+                            return@launch
                         }
                     }
                 }
-                // 都没定位上：恢复手机版，简洁诊断，VIN 复制兜底
-                restoreMobile()
+                // 都没定位上：保持手机版不动，简洁诊断，VIN 复制兜底
                 context.copyText(vin)
-                diagnoseText = "A列没定位上，完整车架号已复制到剪贴板，" +
-                    "可手动查找粘贴。\n车架号后6位：" + vin.takeLast(6) +
+                diagnoseText = "手机版内没定位上（未打开电脑版），" +
+                    "完整车架号已复制到剪贴板，可手动查找粘贴。\n" +
+                    "车架号后6位：" + vin.takeLast(6) +
                     "\n\n" + log.joinToString("\n")
             } finally {
                 searching = false
@@ -2643,18 +2931,8 @@ fun YuDiaoModule() {
 
     LaunchedEffect(Unit) {
         webView.webViewClient = object : WebViewClient() {
-            override fun onPageStarted(view: WebView, url: String,
-                                       favicon: android.graphics.Bitmap?) {
-                // 电脑版重载时尽早注入宽视口，让页面按桌面宽度初始化
-                if (desktopState.value) {
-                    view.evaluateJavascript(ydbDesktopViewportJs(true), null)
-                }
-            }
             override fun onPageFinished(view: WebView, url: String) {
                 CookieManager.getInstance().flush()
-                if (desktopState.value) {
-                    view.evaluateJavascript(ydbDesktopViewportJs(true), null)
-                }
             }
             override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
                 val scheme = req.url.scheme ?: ""
@@ -2669,13 +2947,6 @@ fun YuDiaoModule() {
         // 扫码搜索入口：左下角悬浮钮，避开右侧快捷条和底部表格切换栏
         Column(modifier = Modifier.align(Alignment.BottomStart)
             .padding(start = 14.dp, bottom = 88.dp).zIndex(3f)) {
-            if (desktopForced && !searching) {
-                // 电脑版定位成功后保留桌面布局看高亮，手动恢复手机版
-                OutlinedButton(onClick = { restoreMobile() }) {
-                    Text("恢复手机版")
-                }
-                Spacer(Modifier.height(8.dp))
-            }
             Button(onClick = { scanning = true }, enabled = !searching) {
                 Icon(Icons.Filled.QrCodeScanner, contentDescription = null,
                     modifier = Modifier.size(18.dp))
@@ -2741,6 +3012,7 @@ fun YuDiaoModule() {
             })
     }
 }
+
 
 @Composable
 private fun ToolChip(text: String, onClick: () -> Unit) {
