@@ -2742,10 +2742,439 @@ private suspend fun evalJsForResult(webView: WebView, js: String): String {
     }
 }
 
+/** A 列筛选面板状态（1.5.24）：手机版内可见搜索框且所在容器
+ *  含「筛选/排序」，或有「筛选排序/按值筛选」标题，即面板已打开。 */
+private const val YDB_FILTER_STATE_JS = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var titles=0;
+  ydbDocs().forEach(function(doc){
+    try{
+      var els=doc.querySelectorAll('div, span, p, button');
+      for(var i=0;i<els.length;i++){
+        var t=(els[i].textContent||'').trim();
+        if((t==='筛选排序' || t==='筛选' || t==='按值筛选'
+            || t==='排序和筛选') && ydbVisible(els[i])){
+          var r=els[i].getBoundingClientRect();
+          if(r.width>0 && r.width<320 && r.height>0 && r.height<90)
+            titles++;
+        }
+      }
+    }catch(e){}
+  });
+  var searchBox=null;
+  ydbInputs().forEach(function(el){
+    if(searchBox || !ydbVisible(el) || el.disabled) return;
+    var hint=ydbHint(el);
+    if(!/搜索|search/.test(hint)) return;
+    var cur=el;
+    for(var up=0;up<7 && cur;up++){
+      var txt=(cur.textContent||'');
+      var r=cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+      if(r && r.width>0 && txt.length<4000
+          && /筛选|排序/.test(txt)){ searchBox=el; break; }
+      cur=cur.parentElement;
+    }
+  });
+  if(searchBox) return 'open|搜索框'+ydbDesc(searchBox)+';标题'+titles;
+  if(titles>0) return 'open|筛选标题'+titles+';搜索框未定位';
+  return 'closed|筛选面板未打开';
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** 打开 A 列筛选面板（1.5.24，手机版内，不切电脑版）：依次试
+ *  ①DOM 里 A 列区域的筛选图标/按钮 ②内部 JS 筛选 API 白名单
+ *  show/open 方法（传列号 0）③点 A 列列头。只打开面板不改表。 */
+private const val YDB_OPEN_FILTER_JS = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  // ① DOM 筛选图标：提示/类名含筛选/filter，位于左侧 A 列区域上方
+  var best=null,bestArea=1e18;
+  ydbDocs().forEach(function(doc){
+    try{
+      var vw=doc.defaultView.innerWidth||0, vh=doc.defaultView.innerHeight||0;
+      var els=doc.querySelectorAll(
+        'button, a, div, span, i, svg, [role="button"]');
+      for(var i=0;i<els.length;i++){
+        var el=els[i];
+        var label=((el.getAttribute && (el.getAttribute('aria-label')
+          || el.getAttribute('title'))) || '');
+        var hint=(label+' '+ydbHint(el)).toLowerCase();
+        if(!/筛选|filter/.test(hint)) continue;
+        if(/清除|取消|关闭|clear|cancel|close/.test(hint)) continue;
+        if(!ydbVisible(el)) continue;
+        var r=el.getBoundingClientRect();
+        if(r.width<=0 || r.width>200 || r.height<=0 || r.height>90)
+          continue;
+        if(r.left>vw*0.55 || r.top>vh*0.6) continue;
+        var area=r.width*r.height;
+        if(area<bestArea){ bestArea=area; best=el; }
+      }
+    }catch(e){}
+  });
+  if(best){
+    try{ best.click(); }catch(e){
+      ['pointerdown','mousedown','pointerup','mouseup','click']
+        .forEach(function(type){
+          try{ best.dispatchEvent(new MouseEvent(type,
+            {bubbles:true,cancelable:true})); }catch(e2){}
+        });
+    }
+    return 'clicked|DOM筛选图标'+ydbDesc(best);
+  }
+  // ② 内部 JS 筛选 API：只调 show/open 类方法，传 A 列号 0
+  var roots=[];
+  function addRoot(name,obj){
+    if(obj && (typeof obj==='object' || typeof obj==='function'))
+      roots.push({name:name,obj:obj});
+  }
+  try{ addRoot('SpreadsheetApp',window.SpreadsheetApp); }catch(e){}
+  try{
+    var wb=window.SpreadsheetApp && window.SpreadsheetApp.workbook;
+    addRoot('workbook',wb);
+    if(wb){
+      addRoot('worksheetManager',wb.worksheetManager);
+      var ws=null;
+      try{
+        var list=wb.worksheetManager
+          && wb.worksheetManager.getSheetList();
+        if(list && list.length) ws=list[0];
+      }catch(e){}
+      try{ if(!ws && wb.getActiveSheet) ws=wb.getActiveSheet(); }
+      catch(e){}
+      addRoot('activeSheet',ws);
+      try{ if(ws && ws.setActiveCell) ws.setActiveCell(0,0); }catch(e){}
+    }
+  }catch(e){}
+  var called=[];
+  roots.forEach(function(root){
+    var cur=root.obj,depth=0,seen={};
+    while(cur && depth<3){
+      var keys=[];
+      try{ keys=Object.getOwnPropertyNames(cur); }catch(e){}
+      keys.forEach(function(k){
+        if(seen[k]) return;
+        seen[k]=1;
+        if(!/filter/i.test(k)) return;
+        var v=null;
+        try{ v=root.obj[k]; }catch(e){}
+        if(typeof v==='function' && /^(show|open)/i.test(k)
+            && called.length<4){
+          try{ v.call(root.obj,0); called.push(root.name+'.'+k+'(0)'); }
+          catch(e){
+            try{ v.call(root.obj); called.push(root.name+'.'+k+'()'); }
+            catch(e2){}
+          }
+        }else if(v && typeof v==='object'){
+          ['show','open','showPanel','openPanel','showFilter',
+           'openFilter'].forEach(function(m){
+            if(typeof v[m]==='function' && called.length<4){
+              try{ v[m](0); called.push(root.name+'.'+k+'.'+m+'(0)'); }
+              catch(e){
+                try{ v[m](); called.push(root.name+'.'+k+'.'+m+'()'); }
+                catch(e2){}
+              }
+            }
+          });
+        }
+      });
+      try{ cur=Object.getPrototypeOf(cur); }catch(e){ cur=null; }
+      depth++;
+    }
+  });
+  if(called.length) return 'clicked|内部筛选API:'+called.join(',');
+  // ③ 点 A 列列头（文字正好是 A 的小元素，靠左靠上）
+  var head=null,headArea=1e18;
+  ydbDocs().forEach(function(doc){
+    try{
+      var vw=doc.defaultView.innerWidth||0;
+      var els=doc.querySelectorAll('div, span, th, td');
+      for(var i=0;i<els.length;i++){
+        var el=els[i];
+        if((el.textContent||'').trim()!=='A') continue;
+        if(!ydbVisible(el)) continue;
+        var r=el.getBoundingClientRect();
+        if(r.width<16 || r.width>320 || r.height<12 || r.height>70)
+          continue;
+        if(r.left>vw*0.4 || r.top>320) continue;
+        var area=r.width*r.height;
+        if(area<headArea){ headArea=area; head=el; }
+      }
+    }catch(e){}
+  });
+  if(head){
+    try{ head.click(); }catch(e){}
+    return 'clicked|A列列头'+ydbDesc(head);
+  }
+  return 'notfound|DOM筛选图标/内部API/A列列头都没找到';
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** 点筛选菜单项（1.5.24）：点 A 列头后若弹出菜单，点其中
+ *  「筛选/筛选排序/创建筛选」小元素打开面板。 */
+private const val YDB_CLICK_FILTER_MENU_JS = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var best=null,bestArea=1e18;
+  ydbDocs().forEach(function(doc){
+    try{
+      var els=doc.querySelectorAll('button, a, div, span, li, [role="menuitem"]');
+      for(var i=0;i<els.length;i++){
+        var el=els[i];
+        var t=(el.textContent||'').trim();
+        if(t!=='筛选' && t!=='筛选排序' && t!=='创建筛选'
+            && t!=='排序和筛选' && t!=='按值筛选') continue;
+        if(!ydbVisible(el)) continue;
+        var r=el.getBoundingClientRect();
+        if(r.width<=0 || r.width>340 || r.height<=0 || r.height>90)
+          continue;
+        var area=r.width*r.height;
+        if(area<bestArea){ bestArea=area; best=el; }
+      }
+    }catch(e){}
+  });
+  if(!best) return 'noentry|没找到筛选菜单项';
+  try{ best.click(); }catch(e){
+    ['pointerdown','mousedown','pointerup','mouseup','click']
+      .forEach(function(type){
+        try{ best.dispatchEvent(new MouseEvent(type,
+          {bubbles:true,cancelable:true})); }catch(e2){}
+      });
+  }
+  return 'clicked|筛选菜单'+ydbDesc(best);
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** canvas 上点 A 列筛选图标位置（1.5.24，最后手段）：按内部模型
+ *  A 列宽估算图标在 A 列头右端，派发触摸/指针/鼠标事件。
+ *  只点这一处，不改表。 */
+private const val YDB_TAP_FILTER_CANVAS_JS = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var big=null,bigArea=0;
+  ydbDocs().forEach(function(doc){
+    try{
+      var cs=doc.querySelectorAll('canvas');
+      for(var i=0;i<cs.length;i++){
+        var r=cs[i].getBoundingClientRect();
+        if(r.width*r.height>bigArea){ bigArea=r.width*r.height; big=cs[i]; }
+      }
+    }catch(e){}
+  });
+  if(!big) return 'nocanvas|没有canvas';
+  var rect=big.getBoundingClientRect();
+  var colW=0;
+  try{
+    var wb=window.SpreadsheetApp && window.SpreadsheetApp.workbook;
+    var list=wb && wb.worksheetManager
+      && wb.worksheetManager.getSheetList();
+    var ws=list && list[0];
+    if(ws){
+      ['getColWidth','getColumnWidth','getColWidths'].forEach(function(m){
+        if(!colW && typeof ws[m]==='function'){
+          try{
+            var v=ws[m](0);
+            if(typeof v==='number' && v>30 && v<600) colW=v;
+          }catch(e){}
+        }
+      });
+    }
+  }catch(e){}
+  // 行号栏约 36，A 列宽取模型值或估 150；图标在 A 列头右端内侧，
+  // 纵向在列字母头（约 26）下方第一行中间
+  var x=rect.left+36+(colW||150)-14;
+  var y=rect.top+26+16;
+  if(x>rect.left+rect.width*0.6) x=rect.left+rect.width*0.38;
+  var win=big.ownerDocument.defaultView;
+  ['pointerdown','touchstart','mousedown','pointerup','touchend',
+   'mouseup','click'].forEach(function(type){
+    try{
+      var ev;
+      if(type.indexOf('pointer')===0 && win.PointerEvent)
+        ev=new win.PointerEvent(type,{bubbles:true,cancelable:true,
+          clientX:x,clientY:y,pointerId:1,pointerType:'touch'});
+      else if(type.indexOf('touch')===0 && win.TouchEvent
+          && win.Touch){
+        var touch=new win.Touch({identifier:1,target:big,
+          clientX:x,clientY:y});
+        ev=new win.TouchEvent(type,{bubbles:true,cancelable:true,
+          touches:type==='touchend'?[]:[touch],
+          changedTouches:[touch]});
+      }else
+        ev=new win.MouseEvent(type,{bubbles:true,cancelable:true,
+          clientX:x,clientY:y});
+      big.dispatchEvent(ev);
+    }catch(e){}
+  });
+  return 'tapped|canvas A列筛选位 x='+Math.round(x)+' y='+Math.round(y)
+    +';A列宽='+(colW||'估150');
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** 筛选面板搜索框填 VIN 并触发搜索（1.5.24）：只认筛选面板内
+ *  搜索框（提示含搜索且容器含筛选/排序），真实填值 + input/
+ *  change/keyup + 回车，让面板按 VIN 筛选值列表。 */
+private fun ydbFillFilterSearchJs(vin: String): String = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var vin='$vin';
+  var scored=[];
+  ydbInputs().forEach(function(el){
+    var tag=(el.tagName||'').toUpperCase();
+    var type=((el.getAttribute && el.getAttribute('type'))||'')
+      .toLowerCase();
+    if(tag==='INPUT' && ['password','hidden','checkbox','radio',
+        'file','button','submit'].indexOf(type)>=0) return;
+    if(el.disabled || el.readOnly || !ydbVisible(el)) return;
+    var hint=ydbHint(el);
+    var score=0;
+    if(/搜索|search/.test(hint)) score+=50;
+    if(type==='search') score+=20;
+    var cur=el,inPanel=false;
+    for(var up=0;up<7 && cur;up++){
+      var txt=(cur.textContent||'');
+      var r=cur.getBoundingClientRect
+        ? cur.getBoundingClientRect() : null;
+      if(r && r.width>0 && txt.length<4000
+          && /筛选|排序/.test(txt)){ inPanel=true; break; }
+      cur=cur.parentElement;
+    }
+    if(inPanel) score+=50;
+    if(/名称|name-?box|公式|formula|车架|vin/.test(hint)) score-=70;
+    scored.push({el:el,score:score});
+  });
+  scored.sort(function(a,b){ return b.score-a.score; });
+  if(!scored.length || scored[0].score<80)
+    return 'noinput|筛选面板搜索框没定位到，最高分='
+      +(scored.length?scored[0].score:'无');
+  var el=scored[0].el;
+  var r=el.getBoundingClientRect();
+  window.__ydbFilterSearchRect={left:r.left,top:r.top,
+    width:r.width,height:r.height};
+  ydbFill(el,vin);
+  ['keyup','change'].forEach(function(type){
+    try{ el.dispatchEvent(new Event(type,{bubbles:true})); }catch(e){}
+  });
+  ydbEnter(el);
+  return 'filled|筛选搜索框'+ydbDesc(el)+':'+scored[0].score;
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** 筛选搜索后应用（1.5.24）：值列表里找含完整 VIN 的小行，
+ *  未选中就点它（或其复选框），再点面板内「确定/应用」应用
+ *  筛选；没找到匹配行不点确定，免得应用错筛选。 */
+private fun ydbApplyFilterSearchJs(vin: String): String = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var vin='$vin';
+  var best=null,bestArea=1e18;
+  ydbDocs().forEach(function(doc){
+    try{
+      var els=doc.querySelectorAll('div, span, li, label, td');
+      for(var i=0;i<els.length;i++){
+        var el=els[i];
+        var t=(el.textContent||'').trim().toUpperCase();
+        if(t.indexOf(vin)<0 || t.length>60) continue;
+        if(!ydbVisible(el)) continue;
+        var r=el.getBoundingClientRect();
+        if(r.width<=0 || r.width>520 || r.height<=0 || r.height>90)
+          continue;
+        var area=r.width*r.height;
+        if(area<bestArea){ bestArea=area; best=el; }
+      }
+    }catch(e){}
+  });
+  if(!best) return 'nomatch|筛选值列表里没找到完整车架号行';
+  var row=best;
+  for(var up=0;up<4 && row.parentElement;up++){
+    var pr=row.parentElement.getBoundingClientRect();
+    if(pr.height>0 && pr.height<=90 && pr.width<=560)
+      row=row.parentElement;
+    else break;
+  }
+  var checked=false;
+  try{
+    var cls=String(row.className||'')+' '+String(best.className||'');
+    if(/checked|selected|active/.test(cls)) checked=true;
+    if(row.getAttribute && row.getAttribute('aria-checked')==='true')
+      checked=true;
+    var cb=row.querySelector
+      && row.querySelector('input[type="checkbox"]');
+    if(cb && cb.checked) checked=true;
+    if(!checked){
+      if(cb) cb.click();
+      else row.click();
+    }
+  }catch(e){}
+  return 'listed|已选筛选值行'+ydbDesc(row)
+    +(checked?'(原本已选)':'(已点选)');
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** 点筛选面板「确定/应用」（1.5.24）：只点筛选面板容器内
+ *  文字正好是确定/应用/完成的小按钮。 */
+private const val YDB_CONFIRM_FILTER_JS = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var best=null,bestArea=1e18;
+  ydbDocs().forEach(function(doc){
+    try{
+      var els=doc.querySelectorAll('button, a, div, span');
+      for(var i=0;i<els.length;i++){
+        var el=els[i];
+        var t=(el.textContent||'').trim();
+        if(t!=='确定' && t!=='应用' && t!=='完成') continue;
+        if(!ydbVisible(el)) continue;
+        var r=el.getBoundingClientRect();
+        if(r.width<=0 || r.width>260 || r.height<=0 || r.height>90)
+          continue;
+        var cur=el,inPanel=false;
+        for(var up=0;up<7 && cur;up++){
+          var txt=(cur.textContent||'');
+          if(txt.length<4000 && /筛选|排序|清除/.test(txt)){
+            inPanel=true; break;
+          }
+          cur=cur.parentElement;
+        }
+        if(!inPanel) continue;
+        var area=r.width*r.height;
+        if(area<bestArea){ bestArea=area; best=el; }
+      }
+    }catch(e){}
+  });
+  if(!best) return 'noconfirm|筛选面板里没找到确定/应用按钮';
+  try{ best.click(); }catch(e){
+    ['pointerdown','mousedown','pointerup','mouseup','click']
+      .forEach(function(type){
+        try{ best.dispatchEvent(new MouseEvent(type,
+          {bubbles:true,cancelable:true})); }catch(e2){}
+      });
+  }
+  return 'confirmed|已点筛选确定'+ydbDesc(best);
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
 /** 荣威预调表：腾讯文档，应用内微信扫码登录不跳微信，手动粘贴。
  *  1.5.24 扫码搜索改手机版内搜索（Ws：不要打开电脑版）：
  *  全程不切电脑版、不改视口、不换 UA、不重载，页面保持手机版。
- *  扫码后依次：①DOM 查找（只认左侧 A 列区域）②手机版内查找：
+ *  流程顺序（Ws 定）：点扫码搜索 → 先打开 A 列筛选面板 →
+ *  再出扫描界面 → 扫描结果自动填回筛选面板搜索框并触发搜索
+ *  （选匹配值 + 点确定应用筛选）。面板没打开/搜索框没填上时
+ *  才走兜底依次：①DOM 查找（只认左侧 A 列区域）②手机版内查找：
  *  名称框（若有）选 A:A → 点手机版查找入口/内部 JS 查找 API/
  *  合成 Ctrl+F 填完整 VIN 回车，核对计数与落点列=A
  *  ③内部模型：SpreadsheetApp 各工作表先 A 列、再整行搜完整
@@ -2765,12 +3194,76 @@ fun YuDiaoModule() {
     var searchStage by remember { mutableStateOf("") }
     var diagnoseText by remember { mutableStateOf<String?>(null) }
     var resultDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var filterNote by remember { mutableStateOf("") }
+
+    // 点扫码搜索：先打开 A 列筛选面板，再出扫描界面（Ws 流程顺序）。
+    // 面板打开失败也照常扫码，扫完走手机版内查找/模型/导出兜底。
+    fun startScanSearch() {
+        if (searching || scanning) return
+        searching = true
+        searchStage = "打开A列筛选…"
+        scope.launch {
+            val notes = mutableListOf<String>()
+            try {
+                var state = evalJsForResult(webView, YDB_FILTER_STATE_JS)
+                notes.add("筛选面板状态: $state")
+                if (!state.startsWith("open|")) {
+                    val open = evalJsForResult(webView, YDB_OPEN_FILTER_JS)
+                    notes.add("打开A列筛选: $open")
+                    delay(900)
+                    state = evalJsForResult(webView, YDB_FILTER_STATE_JS)
+                    notes.add("打开后状态: $state")
+                }
+                if (!state.startsWith("open|")) {
+                    val menu = evalJsForResult(
+                        webView, YDB_CLICK_FILTER_MENU_JS)
+                    notes.add("筛选菜单: $menu")
+                    if (menu.startsWith("clicked|")) {
+                        delay(900)
+                        state = evalJsForResult(
+                            webView, YDB_FILTER_STATE_JS)
+                        notes.add("菜单后状态: $state")
+                    }
+                }
+                if (!state.startsWith("open|")) {
+                    val tap = evalJsForResult(
+                        webView, YDB_TAP_FILTER_CANVAS_JS)
+                    notes.add("canvas点A列筛选: $tap")
+                    delay(900)
+                    state = evalJsForResult(webView, YDB_FILTER_STATE_JS)
+                    notes.add("canvas后状态: $state")
+                    if (!state.startsWith("open|")) {
+                        val menu2 = evalJsForResult(
+                            webView, YDB_CLICK_FILTER_MENU_JS)
+                        notes.add("筛选菜单2: $menu2")
+                        if (menu2.startsWith("clicked|")) {
+                            delay(900)
+                            state = evalJsForResult(
+                                webView, YDB_FILTER_STATE_JS)
+                            notes.add("菜单2后状态: $state")
+                        }
+                    }
+                }
+                filterNote = notes.joinToString("\n")
+                if (!state.startsWith("open|")) {
+                    Toast.makeText(context,
+                        "A列筛选面板没打开，先扫码再手机版内查找",
+                        Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                searching = false
+                searchStage = ""
+                scanning = true
+            }
+        }
+    }
 
     fun runSearch(vin: String) {
         if (searching) return
         searching = true
         scope.launch {
             val log = mutableListOf<String>()
+            if (filterNote.isNotEmpty()) log.add(filterNote)
             // 本地搜整行命中：先在手机版内定位 A 列对应行，再弹整行
             suspend fun showLocalResult(json: String, label: String): Boolean {
                 val result = formatYdbLocalResult(json, vin) ?: return false
@@ -2786,6 +3279,53 @@ fun YuDiaoModule() {
                     else "\n手机版内定位没确认到，以上整行信息为准。"
                 }
                 resultDialog = Pair(result.first, body)
+                return true
+            }
+            // 扫描结果自动输入 A 列筛选面板搜索框并触发搜索：
+            // 面板不在就先重开一次；填上后选匹配值行 + 点确定应用。
+            // 回 true 表示已在筛选面板完成搜索，不再走兜底。
+            suspend fun tryFilterSearch(
+                vin: String, log: MutableList<String>): Boolean {
+                searchStage = "填入筛选搜索框…"
+                var state = evalJsForResult(webView, YDB_FILTER_STATE_JS)
+                log.add("⓪ 筛选面板状态: $state")
+                if (!state.startsWith("open|")) {
+                    val open = evalJsForResult(webView, YDB_OPEN_FILTER_JS)
+                    log.add("⓪ 重开A列筛选: $open")
+                    delay(900)
+                    state = evalJsForResult(webView, YDB_FILTER_STATE_JS)
+                    log.add("⓪ 重开后状态: $state")
+                }
+                if (!state.startsWith("open|")) return false
+                val fill = evalJsForResult(
+                    webView, ydbFillFilterSearchJs(vin))
+                log.add("⓪ 筛选搜索框填入: $fill")
+                if (!fill.startsWith("filled|")) return false
+                delay(1000)
+                var apply = evalJsForResult(
+                    webView, ydbApplyFilterSearchJs(vin))
+                log.add("⓪ 筛选值行: $apply")
+                if (!apply.startsWith("listed|")) {
+                    delay(1000)
+                    apply = evalJsForResult(
+                        webView, ydbApplyFilterSearchJs(vin))
+                    log.add("⓪ 筛选值行(重试): $apply")
+                }
+                if (!apply.startsWith("listed|")) {
+                    // 已填入搜索框但值列表没匹配行：不点确定，
+                    // 继续内部模型/导出搜整行兜底
+                    log.add("⓪ 筛选搜索已填入但无匹配行，继续兜底")
+                    return false
+                }
+                delay(500)
+                val confirm = evalJsForResult(
+                    webView, YDB_CONFIRM_FILTER_JS)
+                log.add("⓪ 筛选确定: $confirm")
+                Toast.makeText(context,
+                    if (confirm.startsWith("confirmed|"))
+                        "已按车架号筛选A列"
+                    else "已在A列筛选搜索车架号",
+                    Toast.LENGTH_SHORT).show()
                 return true
             }
             // 手机版内查找一轮（不切电脑版）：选 A 列 → 查找入口/
@@ -2847,6 +3387,9 @@ fun YuDiaoModule() {
                     log.add("探查(手机版): $probe0")
                     if (probe0.contains("疑似登录页")) {
                         log.add("先在预调表登录并打开表格再扫码搜索")
+                    } else if (tryFilterSearch(vin, log)) {
+                        // 筛选面板搜索框已填 VIN 并触发搜索筛选
+                        return@launch
                     } else {
                         // ① DOM 查找，只认左侧 A 列区域
                         searchStage = "手机版A列查找…"
@@ -2947,7 +3490,7 @@ fun YuDiaoModule() {
         // 扫码搜索入口：左下角悬浮钮，避开右侧快捷条和底部表格切换栏
         Column(modifier = Modifier.align(Alignment.BottomStart)
             .padding(start = 14.dp, bottom = 88.dp).zIndex(3f)) {
-            Button(onClick = { scanning = true }, enabled = !searching) {
+            Button(onClick = { startScanSearch() }, enabled = !searching) {
                 Icon(Icons.Filled.QrCodeScanner, contentDescription = null,
                     modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
@@ -2973,7 +3516,7 @@ fun YuDiaoModule() {
                 }
             },
             confirmButton = {
-                Button(onClick = { resultDialog = null; scanning = true }) {
+                Button(onClick = { resultDialog = null; startScanSearch() }) {
                     Text("再扫一次")
                 }
             },
@@ -3003,7 +3546,7 @@ fun YuDiaoModule() {
                 }
             },
             confirmButton = {
-                Button(onClick = { diagnoseText = null; scanning = true }) {
+                Button(onClick = { diagnoseText = null; startScanSearch() }) {
                     Text("再扫一次")
                 }
             },
