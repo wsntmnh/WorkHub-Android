@@ -32,6 +32,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -1392,12 +1395,544 @@ const val HONGXUN_TAP_JS = """
 })();
 """
 
-/** 荣威预调表：腾讯文档，应用内微信扫码登录不跳微信，手动粘贴。 */
+/** 预调表扫码搜索共用 JS 小工具（1.5.22 同步 iOS）：同源 iframe 一并找，
+ *  描述只回标签/类名/尺寸等结构信息，不回页面文字内容。 */
+private const val YDB_JS_COMMON = """
+function ydbDocs(){
+  var out=[document];
+  function walk(win, depth){
+    if(depth>2) return;
+    try{
+      var frs=win.frames;
+      for(var i=0;i<frs.length;i++){
+        try{
+          var d=frs[i].document;
+          if(d && out.indexOf(d)<0){ out.push(d); walk(frs[i], depth+1); }
+        }catch(e){}
+      }
+    }catch(e){}
+  }
+  walk(window, 0);
+  return out;
+}
+function ydbVisible(el){
+  try{
+    if(!el || !el.getBoundingClientRect) return false;
+    var r=el.getBoundingClientRect();
+    if(r.width<=0 || r.height<=0) return false;
+    var st=el.ownerDocument.defaultView.getComputedStyle(el);
+    return st.display!=='none' && st.visibility!=='hidden';
+  }catch(e){ return false; }
+}
+function ydbDesc(el){
+  try{
+    if(!el) return 'none';
+    var c='';
+    try{ c=(el.className && el.className.baseVal!==undefined)
+      ? el.className.baseVal : (el.className||''); }catch(e){}
+    var r=el.getBoundingClientRect();
+    return (el.tagName||'?').toLowerCase()
+      + (el.id ? '#'+String(el.id).substring(0,24) : '')
+      + (c ? '.'+String(c).split(' ').join('.').substring(0,40) : '')
+      + ' ' + Math.round(r.width) + 'x' + Math.round(r.height)
+      + '@' + Math.round(r.left) + ',' + Math.round(r.top);
+  }catch(e){ return '?'; }
+}
+function ydbHint(el){
+  var t='';
+  try{
+    ['placeholder','aria-label','title','name','id','data-placeholder'].forEach(function(a){
+      t+=' '+((el.getAttribute && el.getAttribute(a))||'');
+    });
+    t+=' '+((el.className && el.className.baseVal!==undefined)
+      ? el.className.baseVal : (el.className||''));
+  }catch(e){}
+  return t.toLowerCase();
+}
+function ydbFill(el, v){
+  try{ el.focus({preventScroll:true}); }catch(e){ try{ el.focus(); }catch(e2){} }
+  var tag=(el.tagName||'').toUpperCase();
+  if(tag==='INPUT' || tag==='TEXTAREA'){
+    try{
+      var proto=tag==='TEXTAREA'
+        ? el.ownerDocument.defaultView.HTMLTextAreaElement.prototype
+        : el.ownerDocument.defaultView.HTMLInputElement.prototype;
+      var setter=Object.getOwnPropertyDescriptor(proto,'value').set;
+      setter.call(el, v);
+    }catch(e){ el.value=v; }
+    try{ el.dispatchEvent(new InputEvent('input',
+      {bubbles:true, inputType:'insertText', data:v})); }
+    catch(e){ el.dispatchEvent(new Event('input',{bubbles:true})); }
+    el.dispatchEvent(new Event('change',{bubbles:true}));
+  }else if(el.isContentEditable){
+    try{
+      var sel=el.ownerDocument.defaultView.getSelection();
+      var range=el.ownerDocument.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges(); sel.addRange(range);
+      el.ownerDocument.execCommand('insertText', false, v);
+    }catch(e){ el.textContent=v; }
+  }
+}
+function ydbEnter(el){
+  ['keydown','keypress','keyup'].forEach(function(type){
+    try{
+      var ev=new KeyboardEvent(type,{key:'Enter', code:'Enter',
+        keyCode:13, which:13, bubbles:true, cancelable:true});
+      try{ Object.defineProperty(ev,'keyCode',{get:function(){return 13;}}); }catch(e){}
+      try{ Object.defineProperty(ev,'which',{get:function(){return 13;}}); }catch(e){}
+      el.dispatchEvent(ev);
+    }catch(e){}
+  });
+}
+function ydbInputs(){
+  var out=[];
+  ydbDocs().forEach(function(doc){
+    try{
+      var els=doc.querySelectorAll('input, textarea, [contenteditable="true"]');
+      for(var i=0;i<els.length;i++) out.push(els[i]);
+    }catch(e){}
+  });
+  return out;
+}
+function ydbInputValue(el){
+  var tag=(el.tagName||'').toUpperCase();
+  if(tag==='INPUT' || tag==='TEXTAREA') return el.value||'';
+  return el.textContent||'';
+}
+"""
+
+/** ① DOM 文本查找：文本节点含完整 VIN 的最小可见元素滚动到中间并高亮。
+ *  腾讯文档表格多为 canvas 渲染时这里找不到，交给 ②③ 兜底。 */
+private fun ydbDomFindJs(vin: String): String = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var vin='$vin';
+  var docs=ydbDocs();
+  var scanned=0, canvasCount=0, best=null;
+  for(var di=0; di<docs.length; di++){
+    var doc=docs[di];
+    try{ canvasCount+=doc.querySelectorAll('canvas').length; }catch(e){}
+    if(!doc.body) continue;
+    // 输入框值里正好是 VIN（编辑框/公式栏）也算找到，但优先级低于单元格文本
+    var walker=doc.createTreeWalker(doc.body, 4, null);
+    var node;
+    while((node=walker.nextNode()) && scanned<30000){
+      scanned++;
+      var text=(node.nodeValue||'').toUpperCase();
+      if(text.indexOf(vin)<0) continue;
+      var el=node.parentElement;
+      // 向上找最小的可见祖先；整页大容器不算精确定位
+      var cand=null, cur=el;
+      for(var up=0; up<5 && cur && cur!==doc.body; up++){
+        if(ydbVisible(cur)){
+          var r=cur.getBoundingClientRect();
+          var vw=doc.defaultView.innerWidth||0, vh=doc.defaultView.innerHeight||0;
+          if(r.width<=vw*0.92 && r.height<=vh*0.5){ cand=cur; break; }
+        }
+        cur=cur.parentElement;
+      }
+      if(!cand) continue;
+      var exact=(node.nodeValue||'').trim().toUpperCase()===vin;
+      var score=exact?2:1;
+      if(!best || score>best.score) best={el:cand, node:node, score:score, doc:doc};
+      if(exact) break;
+    }
+    if(best && best.score===2) break;
+  }
+  if(!best) return 'notfound|docs='+docs.length+';textNodes='+scanned+';canvas='+canvasCount;
+  var el=best.el;
+  try{ el.scrollIntoView({block:'center', inline:'center'}); }catch(e){}
+  try{
+    var sel=best.doc.defaultView.getSelection();
+    var range=best.doc.createRange();
+    range.selectNodeContents(best.node);
+    sel.removeAllRanges(); sel.addRange(range);
+  }catch(e){}
+  var oldOutline=el.style.outline, oldBg=el.style.backgroundColor,
+      oldShadow=el.style.boxShadow;
+  el.style.outline='3px solid #f59e0b';
+  el.style.backgroundColor='rgba(245,158,11,0.35)';
+  el.style.boxShadow='0 0 0 4px rgba(245,158,11,0.45)';
+  setTimeout(function(){
+    try{ el.style.outline=oldOutline; el.style.backgroundColor=oldBg;
+      el.style.boxShadow=oldShadow; }catch(e){}
+  }, 8000);
+  return 'found|'+ydbDesc(el);
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** ②-a 合成 Ctrl+F：派发给文档/正文/当前焦点/最大 canvas 及同源 iframe。 */
+private fun ydbCtrlFJs(): String = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var sent=0;
+  ydbDocs().forEach(function(doc){
+    var targets=[];
+    try{
+      var canvases=doc.querySelectorAll('canvas'), big=null, bigArea=0;
+      for(var i=0;i<canvases.length;i++){
+        var r=canvases[i].getBoundingClientRect();
+        if(r.width*r.height>bigArea){ bigArea=r.width*r.height; big=canvases[i]; }
+      }
+      if(big){ try{ big.focus({preventScroll:true}); }catch(e){} targets.push(big); }
+    }catch(e){}
+    if(doc.activeElement) targets.push(doc.activeElement);
+    if(doc.body) targets.push(doc.body);
+    targets.push(doc);
+    targets.forEach(function(t){
+      ['keydown','keypress','keyup'].forEach(function(type){
+        try{
+          var ev=new KeyboardEvent(type,{key:'f', code:'KeyF', keyCode:70,
+            which:70, ctrlKey:true, bubbles:true, cancelable:true});
+          try{ Object.defineProperty(ev,'keyCode',{get:function(){return 70;}}); }catch(e){}
+          try{ Object.defineProperty(ev,'which',{get:function(){return 70;}}); }catch(e){}
+          t.dispatchEvent(ev); sent++;
+        }catch(e){}
+      });
+    });
+  });
+  return 'sent|events='+sent;
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** ②-b 找 Ctrl+F 打开的查找框填 VIN 回车：按提示词/焦点/位置打分，
+ *  排除名称框、公式栏和业务 VIN 框，免得填错框。 */
+private fun ydbFillFindBoxJs(vin: String): String = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var vin='$vin';
+  var cellRef=/^\$?[A-Za-z]{1,3}\$?[0-9]+(:\$?[A-Za-z]{1,3}\$?[0-9]+)?$/;
+  var scored=[];
+  ydbInputs().forEach(function(el){
+    var tag=(el.tagName||'').toUpperCase();
+    var type=((el.getAttribute && el.getAttribute('type'))||'').toLowerCase();
+    if(tag==='INPUT' && ['password','hidden','checkbox','radio','file','button','submit']
+        .indexOf(type)>=0) return;
+    if(el.disabled || el.readOnly || !ydbVisible(el)) return;
+    var hint=ydbHint(el);
+    var r=el.getBoundingClientRect();
+    var vw=el.ownerDocument.defaultView.innerWidth||0;
+    var vh=el.ownerDocument.defaultView.innerHeight||0;
+    var value=ydbInputValue(el).trim();
+    var score=0;
+    if(/查找|搜索|find|search/.test(hint)) score+=50;
+    if(type==='search') score+=20;
+    if(el.ownerDocument.activeElement===el) score+=30;
+    if(value==='') score+=10;
+    if(r.top<vh*0.4) score+=10;
+    if(r.width>=80 && r.width<=460) score+=5;
+    if(/名称|name-?box|公式|formula/.test(hint)) score-=70;
+    if(cellRef.test(value)) score-=70;
+    if(r.width>vw*0.6 && r.top<200) score-=50;
+    if(/车架|vin/.test(hint)) score-=40;
+    scored.push({el:el, score:score});
+  });
+  scored.sort(function(a,b){ return b.score-a.score; });
+  var top=scored.slice(0,3).map(function(s){
+    return ydbDesc(s.el)+':'+s.score; }).join(' ; ');
+  if(!scored.length || scored[0].score<30)
+    return 'noinput|candidates='+(top||'无');
+  var el=scored[0].el;
+  ydbFill(el, vin);
+  ydbEnter(el);
+  return 'filled|'+ydbDesc(el)+':'+scored[0].score;
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** ②-c 回车后核对查找结果：明确未找到 / 计数大于 0 / 高亮或选区命中。
+ *  都判不准时回 unknown，由调用方按“查找框已打开填入”处理，不误报定位成功。 */
+private fun ydbVerifyFindJs(vin: String): String = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var vin='$vin';
+  var notFound=false, countHit='', highlight=0, selectionHit=false;
+  ydbDocs().forEach(function(doc){
+    try{
+      var sel=doc.defaultView.getSelection();
+      if(sel && (sel.toString()||'').toUpperCase().indexOf(vin)>=0) selectionHit=true;
+    }catch(e){}
+    try{
+      var hl=doc.querySelectorAll(
+        '[class*="highlight"],[class*="find-match"],[class*="search-result"],[class*="match-cell"]');
+      for(var i=0;i<hl.length;i++) if(ydbVisible(hl[i])) highlight++;
+    }catch(e){}
+    try{
+      var els=doc.querySelectorAll('div, span, p, button');
+      for(var j=0;j<els.length;j++){
+        var t=((els[j].innerText||els[j].textContent||'')+'').trim();
+        if(!t || t.length>80 || !ydbVisible(els[j])) continue;
+        if(/未找到|没有找到|找不到|无结果|没有结果|0\s*\/\s*0/.test(t)) notFound=true;
+        var m=t.match(/([0-9]+)\s*\/\s*([0-9]+)/);
+        if(m && parseInt(m[2],10)>0) countHit=t.substring(0,30);
+        var m2=t.match(/(?:共|找到)\s*([0-9]+)\s*(?:个|处|条)/);
+        if(m2 && parseInt(m2[1],10)>0) countHit=t.substring(0,30);
+      }
+    }catch(e){}
+  });
+  if(countHit || selectionHit || highlight>0)
+    return 'found|count='+(countHit||'-')+';highlight='+highlight
+      +';selection='+(selectionHit?'有':'无');
+  if(notFound) return 'notfound|查找框显示未找到';
+  return 'unknown|highlight=0;无计数显示';
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** ③ 名称框定位：找公式栏左侧名称框（值是单元格引用或提示含名称），
+ *  填 VIN 回车；回原值供核对是否真的跳转。 */
+private fun ydbFillNameBoxJs(vin: String): String = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var vin='$vin';
+  var cellRef=/^\$?[A-Za-z]{1,3}\$?[0-9]+(:\$?[A-Za-z]{1,3}\$?[0-9]+)?$/;
+  var scored=[];
+  ydbInputs().forEach(function(el){
+    var tag=(el.tagName||'').toUpperCase();
+    if(tag!=='INPUT') return;
+    var type=((el.getAttribute && el.getAttribute('type'))||'').toLowerCase();
+    if(['password','hidden','checkbox','radio','file','button','submit']
+        .indexOf(type)>=0) return;
+    if(el.disabled || el.readOnly || !ydbVisible(el)) return;
+    var hint=ydbHint(el);
+    var r=el.getBoundingClientRect();
+    var vw=el.ownerDocument.defaultView.innerWidth||0;
+    var value=ydbInputValue(el).trim();
+    var score=0;
+    if(/名称|name-?box/.test(hint)) score+=50;
+    if(cellRef.test(value)) score+=50;
+    if(r.top<240) score+=15;
+    if(r.left<vw*0.45) score+=15;
+    if(r.width<=300) score+=10;
+    if(/公式|formula|查找|搜索|find|search/.test(hint)) score-=80;
+    if(r.width>vw*0.5) score-=50;
+    scored.push({el:el, score:score, value:value});
+  });
+  scored.sort(function(a,b){ return b.score-a.score; });
+  var top=scored.slice(0,3).map(function(s){
+    return ydbDesc(s.el)+':'+s.score; }).join(' ; ');
+  if(!scored.length || scored[0].score<50)
+    return 'nonamebox|candidates='+(top||'无');
+  var before=scored[0].value;
+  ydbFill(scored[0].el, vin);
+  ydbEnter(scored[0].el);
+  return 'filled|before='+before+';'+ydbDesc(scored[0].el)+':'+scored[0].score;
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** ③ 核对名称框：报错文案 / 值仍是 VIN（命名定位）/ 值变成别的单元格（已跳转）
+ *  / 值退回原单元格（没定位上）。 */
+private fun ydbVerifyNameBoxJs(vin: String, before: String): String = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var vin='$vin', before='$before';
+  var cellRef=/^\$?[A-Za-z]{1,3}\$?[0-9]+(:\$?[A-Za-z]{1,3}\$?[0-9]+)?$/;
+  var errText='';
+  ydbDocs().forEach(function(doc){
+    try{
+      var els=doc.querySelectorAll('div, span, p');
+      for(var i=0;i<els.length;i++){
+        var t=((els[i].innerText||els[i].textContent||'')+'').trim();
+        if(!t || t.length>90 || !ydbVisible(els[i])) continue;
+        if(/名称无效|引用无效|无法找到|名称不存在|不存在该名称|输入的名称/.test(t))
+          errText=t.substring(0,40);
+      }
+    }catch(e){}
+  });
+  if(errText) return 'notfound|'+errText;
+  var best=null, bestScore=-1;
+  ydbInputs().forEach(function(el){
+    if((el.tagName||'').toUpperCase()!=='INPUT') return;
+    if(!ydbVisible(el)) return;
+    var hint=ydbHint(el);
+    var r=el.getBoundingClientRect();
+    var value=ydbInputValue(el).trim();
+    var score=0;
+    if(/名称|name-?box/.test(hint)) score+=50;
+    if(cellRef.test(value) || value.toUpperCase()===vin) score+=50;
+    if(r.top<240) score+=15;
+    if(r.width<=300) score+=10;
+    if(score>bestScore){ bestScore=score; best=el; }
+  });
+  if(!best || bestScore<50) return 'unknown|名称框不见了';
+  var now=ydbInputValue(best).trim();
+  if(now.toUpperCase()===vin) return 'found|名称框保留VIN';
+  if(cellRef.test(now) && now.toUpperCase()!==before.toUpperCase())
+    return 'found|名称框已跳转到'+now;
+  if(now.toUpperCase()===before.toUpperCase())
+    return 'notfound|名称框退回原单元格'+now;
+  return 'unknown|名称框现值='+now.substring(0,30);
+  }catch(e){ return 'error|'+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** 失败诊断：只回结构信息（canvas/iframe/输入框数量、页面状态），
+ *  不回表格文字，方便截图排查 canvas 渲染下哪一步断了。 */
+private fun ydbDiagnoseJs(vin: String): String = """
+(function(){
+  try{
+  $YDB_JS_COMMON
+  var vin='$vin';
+  var docs=ydbDocs();
+  var canvas=0, bigCanvas='', inputs=0, visibleInputs=0, bodyLen=0, vinInDom=false;
+  docs.forEach(function(doc){
+    try{
+      var cs=doc.querySelectorAll('canvas');
+      canvas+=cs.length;
+      for(var i=0;i<cs.length;i++){
+        var r=cs[i].getBoundingClientRect();
+        if(r.width>0) bigCanvas=Math.round(r.width)+'x'+Math.round(r.height);
+      }
+    }catch(e){}
+    try{
+      var ins=doc.querySelectorAll('input, textarea');
+      inputs+=ins.length;
+      for(var j=0;j<ins.length;j++) if(ydbVisible(ins[j])) visibleInputs++;
+    }catch(e){}
+    try{
+      var t=(doc.body && doc.body.innerText) || '';
+      bodyLen+=t.length;
+      if(t.toUpperCase().indexOf(vin)>=0) vinInDom=true;
+    }catch(e){}
+  });
+  var ae=document.activeElement;
+  return [
+    '页面: ' + location.host + location.pathname,
+    '加载状态: ' + document.readyState
+      + (location.href.indexOf('login')>=0 ? '（疑似登录页，先登录打开表格）' : ''),
+    'iframe: ' + window.frames.length + ' 个，同源文档: ' + docs.length + ' 个',
+    'canvas: ' + canvas + ' 个' + (bigCanvas ? '，最大可见 ' + bigCanvas : '')
+      + (canvas>0 ? '（表格多为 canvas 渲染，DOM 里没有单元格文字）' : ''),
+    '输入框: ' + inputs + ' 个（可见 ' + visibleInputs + ' 个）',
+    '页面文字长度: ' + bodyLen + '，VIN 在 DOM 文字里: ' + (vinInDom ? '有' : '没有'),
+    '当前焦点: ' + ydbDesc(ae)
+  ].join('\n');
+  }catch(e){ return '诊断脚本失败: '+(e && e.message ? e.message : e); }
+})()
+"""
+
+/** evaluateJavascript 并等结果（超时回空串，调用方记进诊断继续下一步）。 */
+private suspend fun evalJsForResult(webView: WebView, js: String): String {
+    val raw = withTimeoutOrNull(4000) {
+        suspendCancellableCoroutine<String> { cont ->
+            webView.post {
+                try {
+                    webView.evaluateJavascript(js) { result ->
+                        if (cont.isActive) cont.resume(result ?: "")
+                    }
+                } catch (e: Exception) {
+                    if (cont.isActive) cont.resume("")
+                }
+            }
+        }
+    } ?: return "timeout|脚本超时无返回"
+    val t = raw.trim()
+    if (t.isEmpty() || t == "null") return "empty|脚本无返回"
+    return try {
+        org.json.JSONTokener(t).nextValue()?.toString() ?: t
+    } catch (e: Exception) {
+        unquoteJsString(t)
+    }
+}
+
+/** 荣威预调表：腾讯文档，应用内微信扫码登录不跳微信，手动粘贴。
+ *  1.5.22 加「扫码搜索」：复用原生扫码只认 17 位校验位 VIN，扫后依次
+ *  ①DOM 文本查找滚动高亮 ②合成 Ctrl+F 打开查找框填 VIN 回车
+ *  ③名称框填 VIN 回车定位；canvas 渲染时靠 ②③ 兜底，失败弹诊断
+ *  并把 VIN 复制到剪贴板方便手动查找粘贴。 */
 @Composable
 fun YuDiaoModule() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val webView = remember { makeWebView(context, desktopUa = true) }
     DisposeWebViewOnRelease(webView)
+    var scanning by remember { mutableStateOf(false) }
+    var searching by remember { mutableStateOf(false) }
+    var searchStage by remember { mutableStateOf("") }
+    var diagnoseText by remember { mutableStateOf<String?>(null) }
+
+    fun runSearch(vin: String) {
+        if (searching) return
+        searching = true
+        scope.launch {
+            val log = mutableListOf<String>()
+            try {
+                val url = webView.url ?: ""
+                if (url.isEmpty() || url == "about:blank") {
+                    log.add("表格还没打开（页面未加载）")
+                } else {
+                    // ① DOM 文本查找滚动高亮
+                    searchStage = "正在表格里查找…"
+                    val dom = evalJsForResult(webView, ydbDomFindJs(vin))
+                    log.add("① DOM查找: $dom")
+                    if (dom.startsWith("found|")) {
+                        Toast.makeText(context, "已在预调表定位", Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
+                    // ② 合成 Ctrl+F 打开查找框，填 VIN 回车，再核对结果
+                    searchStage = "打开查找框查找…"
+                    val ctrlF = evalJsForResult(webView, ydbCtrlFJs())
+                    log.add("② Ctrl+F: $ctrlF")
+                    delay(700)
+                    val fillFind = evalJsForResult(webView, ydbFillFindBoxJs(vin))
+                    log.add("② 查找框填入: $fillFind")
+                    if (fillFind.startsWith("filled|")) {
+                        delay(900)
+                        val verify = evalJsForResult(webView, ydbVerifyFindJs(vin))
+                        log.add("② 查找核对: $verify")
+                        if (verify.startsWith("found|")) {
+                            Toast.makeText(context, "已在预调表定位", Toast.LENGTH_SHORT).show()
+                            return@launch
+                        }
+                        if (verify.startsWith("unknown|")) {
+                            // 查找框已打开并填入，计数/高亮判不准：
+                            // 结果就显示在查找框旁，留给用户看，不再走名称框打乱定位
+                            Toast.makeText(context, "查找框已填入，请看查找结果",
+                                Toast.LENGTH_SHORT).show()
+                            return@launch
+                        }
+                        // 明确未找到：继续 ③ 名称框兜底
+                    }
+                    // ③ 名称框定位
+                    searchStage = "名称框定位…"
+                    val fillName = evalJsForResult(webView, ydbFillNameBoxJs(vin))
+                    log.add("③ 名称框填入: $fillName")
+                    if (fillName.startsWith("filled|")) {
+                        val before = fillName.substringAfter("before=", "")
+                            .substringBefore(";")
+                        delay(800)
+                        val verifyName = evalJsForResult(
+                            webView, ydbVerifyNameBoxJs(vin, before))
+                        log.add("③ 名称框核对: $verifyName")
+                        if (verifyName.startsWith("found|")) {
+                            Toast.makeText(context, "已在预调表定位", Toast.LENGTH_SHORT).show()
+                            return@launch
+                        }
+                    }
+                }
+                // 三步都没定位上：弹诊断，VIN 复制到剪贴板方便手动查找
+                val diag = evalJsForResult(webView, ydbDiagnoseJs(vin))
+                context.copyText(vin)
+                diagnoseText = "扫码搜索没定位上，完整车架号已复制到剪贴板，" +
+                    "可手动打开查找粘贴。\n车架号后6位：" + vin.takeLast(6) +
+                    "\n\n" + log.joinToString("\n") + "\n\n" + diag
+            } finally {
+                searching = false
+                searchStage = ""
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
@@ -1411,7 +1946,47 @@ fun YuDiaoModule() {
         }
         webView.loadUrl("https://docs.qq.com/sheet/DTnZTUGhXdHpzS01x?tab=BB08J2")
     }
-    AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
+    Box(Modifier.fillMaxSize()) {
+        AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
+        // 扫码搜索入口：左下角悬浮钮，避开右侧快捷条和底部表格切换栏
+        Button(onClick = { scanning = true }, enabled = !searching,
+            modifier = Modifier.align(Alignment.BottomStart)
+                .padding(start = 14.dp, bottom = 88.dp).zIndex(3f)) {
+            Icon(Icons.Filled.QrCodeScanner, contentDescription = null,
+                modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(if (searching) searchStage.ifEmpty { "查找中…" } else "扫码搜索")
+        }
+        if (scanning) {
+            // 复用现有原生扫码：只认 17 位校验位 VIN，非 VIN 码忽略继续扫
+            NativeScanOverlay(onCancel = { scanning = false }) { vin ->
+                if (Vin.incompleteReason(vin) != null) return@NativeScanOverlay
+                scanning = false
+                runSearch(vin.uppercase())
+            }
+        }
+    }
+    diagnoseText?.let { text ->
+        AlertDialog(onDismissRequest = { diagnoseText = null },
+            title = { Text("扫码搜索诊断") },
+            text = {
+                Column {
+                    Text(text, fontSize = 13.sp)
+                    TextButton(onClick = {
+                        context.copyText(text)
+                        Toast.makeText(context, "诊断已复制", Toast.LENGTH_SHORT).show()
+                    }) { Text("复制诊断") }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { diagnoseText = null; scanning = true }) {
+                    Text("再扫一次")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { diagnoseText = null }) { Text("关闭") }
+            })
+    }
 }
 
 @Composable
